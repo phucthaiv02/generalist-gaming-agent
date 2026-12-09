@@ -15,12 +15,12 @@ import sys
 SAFE_BUILTINS = {k: getattr(builtins, k) for k in (
     "abs", "min", "max", "len", "range", "sorted", "enumerate", "zip", "int", "float", "round", "sum", "any",
     "all", "list", "dict", "tuple", "set", "bool", "str", "isinstance", "reversed", "map", "filter", "divmod",
-    "pow", "hasattr", "callable", "next", "iter", "ord", "chr", "repr", "format", "frozenset", "slice",
+    "pow", "hasattr", "callable", "next", "iter", "ord", "chr", "repr", "format", "frozenset", "slice", "type",
     "Exception", "ValueError", "IndexError", "KeyError", "ZeroDivisionError", "TypeError")}
 SAFE_BUILTINS["print"] = lambda *a, **k: None
 
 BAD_NAMES = {"eval", "exec", "compile", "open", "input", "globals", "locals", "vars", "getattr", "setattr",
-             "delattr", "breakpoint", "exit", "quit", "help", "memoryview", "type", "object", "super", "dir"}
+             "delattr", "breakpoint", "exit", "quit", "help", "memoryview", "object", "super", "dir"}
 BAD_NODES = (ast.Import, ast.ImportFrom, ast.While, ast.AsyncFunctionDef, ast.Await, ast.Yield, ast.YieldFrom,
              ast.Global, ast.Nonlocal, ast.ClassDef, ast.With, ast.AsyncWith, ast.AsyncFor)
 MATH_NAMES = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
@@ -67,7 +67,7 @@ def strip_source(src: str) -> str:
     return "\n".join(l for l in src.splitlines() if not IMPORT_OK.match(l) and not l.lstrip().startswith("#"))
 
 
-def compile_function(src: str, name: str, extra_globals: dict | None = None, max_chars: int = 3000):
+def compile_function(src: str, name: str, extra_globals: dict | None = None, max_chars: int = 6000):
     """(function, '') or (None, reason)."""
     if not src or f"def {name}" not in src:
         return None, f"no def {name}(...)"

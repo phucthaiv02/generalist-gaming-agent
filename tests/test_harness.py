@@ -212,3 +212,19 @@ def test_trace_report(tmp_path):
     assert len(json.loads((tmp_path / "run_summary.json").read_text())) == 1
     s = summarize(game / "trace.jsonl")
     assert s["inputs_by_source"].get("probe") and s["score_readings"] and s["llm_latency_s"]["coach"]["n"] >= 1
+
+
+def test_unlabeled_controller_block_is_used_and_restart_guard():
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="mock")
+    agent = HarnessAgent(cfg)
+    reply = ("SCREEN: x\nSCORE: 1\nLEARNED: y\nPLAN: z\nMODE: live\nACT: wait 100\n"
+             "```python\ndef control(s):\n    return 'hold ArrowLeft' if type(s.t) is float else ''\n```")
+    agent._apply_advice(reply, 5.0, allow_actions=True)
+    assert agent.ctl is not None and agent.ctl.on, "a bare python block after ACT must start the controller"
+    agent.restart_keys = {"r"}
+    ops = parse_program("tap r; hold ArrowUp 200")
+    assert [o["op"] for o in agent._guard_restart(ops, 10.0, "ctl")] == ["tap", "hold"]   # first one passes
+    assert [o["op"] for o in agent._guard_restart(ops, 12.0, "ctl")] == ["hold"]          # held back
+    assert agent.restart_blocked == 1
+    assert [o["op"] for o in agent._guard_restart(ops, 12.0, "coach")] == ["tap", "hold"]  # the coach may restart
+    assert len(agent._guard_restart(ops, 31.0, "ctl")) == 2

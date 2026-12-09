@@ -38,6 +38,25 @@ MENU_RE = re.compile(r"title|menu|start screen|splash|press (any key|a key|space
                      r"click (to |on )?(start|play|begin|continue)|tap to (start|play)|play button|start button|"
                      r"game ?over|you (died|lose|lost)|try again|retry|continue\?|paused|level (complete|cleared|select)|"
                      r"stage clear|victory|you win|dialog|pop-?up|modal|enter (your )?name|loading", re.I)
+RESTART_EVERY_S = 20.0   # a key the brief names as restart/reset is let through at most this often (ctl/actor)
+_K = r"['\"‘’“”]?([A-Za-z0-9]|Space|Enter|Esc(?:ape)?|Backspace|Tab)['\"‘’“”]?"
+RESTART_RES = [re.compile(r"(?:press|hit|tap|push)\s+(?:the\s+)?" + _K + r"(?:\s+key)?\s+(?:to|=|:)\s*(?:re-?start|reset|retry|try again|play again|new game)", re.I),
+               re.compile(r"(?:re-?start|reset|retry)\w*\s*(?:with|by pressing|using|via|key)?\s*[:=]?\s*" + _K + r"(?:\s+key)?\b", re.I)]
+
+
+def restart_keys_from(info) -> set:
+    """Keys the brief says restart / reset the game (general text parsing, no game knowledge)."""
+    from .commands import norm_key
+    text = f"{info.get('controls', '')} {info.get('description', '')}"
+    keys = set()
+    for rx in RESTART_RES:
+        for m in rx.finditer(text):
+            k = norm_key(m.group(1))
+            if k:
+                keys.add(k.lower())
+    return keys
+
+
 TURN_SETTLE_S = 0.8
 TURN_SETTLE_MAX_S = 3.0
 
@@ -118,6 +137,9 @@ class HarnessAgent:
         self.last_good = None
         self.last_prog_s = 0.0
         self._warm_t = -1e9
+        self.restart_keys = None
+        self.restart_last_t = -1e9
+        self.restart_blocked = 0
 
     # =========================================================================================
     # public interface
@@ -238,6 +260,8 @@ class HarnessAgent:
         frame = Image.open(io.BytesIO(jpeg)).convert("RGB")
         W = int(info.get("width") or frame.size[0])
         H = int(info.get("height") or frame.size[1])
+        if self.restart_keys is None:
+            self.restart_keys = restart_keys_from(info)
         if not self._logged_start:
             self._logged_start = True
             self.glog.write("game_start", el, game_index=self.game_index, info=info, frame_size=frame.size,
@@ -391,7 +415,29 @@ class HarnessAgent:
     # =========================================================================================
     # sending inputs
     # =========================================================================================
+    def _guard_restart(self, ops, el, src):
+        """Restarting throws the run's progress away: a key the brief names as restart is let through from the
+        controller / actor at most once per RESTART_EVERY_S (run 1: a controller pressed R ~550 times)."""
+        if not self.restart_keys or src not in ("ctl", "actor"):
+            return ops
+        out, hit = [], False
+        for o in ops:
+            keys = [o["key"]] if o["op"] == "tap" else (o.get("keys") or []) if o["op"] == "hold" else []
+            if any(k.lower() in self.restart_keys for k in keys):
+                if el - self.restart_last_t < RESTART_EVERY_S:
+                    hit = True
+                    continue
+                self.restart_last_t = el
+            out.append(o)
+        if hit:
+            self.restart_blocked += 1
+            if self.restart_blocked in (1, 10, 100) or self.restart_blocked % 500 == 0:
+                self.mem.event(el, "restart key held back", src=src, blocked=self.restart_blocked,
+                               keys=sorted(self.restart_keys))
+        return out
+
     def _send(self, ops, W, H, el, skey, src):
+        ops = self._guard_restart(ops, el, src)
         comp = Compiler(W, H, self.table, self.pointer, self.crop.box, self.cfg.trail_hold_ms, self.cfg.max_program_ms)
         action = comp.compile(ops, self.use_sequence)
         self.last_prog_s = comp.committed_ms / 1000.0
@@ -497,6 +543,10 @@ class HarnessAgent:
                      "Try something different (click a visible button, Enter, Space, other keys).")
         if self._looping():
             w.append("You repeated the same input 4 times with almost no effect. Change it.")
+        if self.restart_blocked:
+            w.append(f"The restart key ({', '.join(sorted(self.restart_keys))}) was sent {self.restart_blocked} times "
+                     f"too often and held back: it is let through at most once every {RESTART_EVERY_S:.0f} s because "
+                     "restarting throws the run away. Restart only when the run has clearly ended.")
         dead = self.mem.dead_inputs(skey)
         if dead:
             w.append("On this screen these inputs did nothing: " + " | ".join(d[:60] for d in dead))
@@ -672,9 +722,14 @@ class HarnessAgent:
     # =========================================================================================
     def _ctl_advice(self, text: str, el: float) -> None:
         m = re.search(r"(?im)^[ \t*#]*CODE[ \t*]*:", text)
-        if not m:
+        if m:
+            rest = text[m.end():]
+        elif re.search(r"(?m)^\s*def control\s*\(", text):
+            # the model often writes the controller as a bare ```python block after ACT, without "CODE:"
+            # (run 1: 39 controllers of one game were silently ignored that way)
+            rest = text[text.find("```"):] if "```" in text else text
+        else:
             return
-        rest = text[m.end():]
         head = rest.strip().lower()
         if "def control" not in rest:
             if head.startswith("keep") and self.ctl is not None:
