@@ -6,7 +6,10 @@ Conditions follow the published rules and the gateway's documented behaviour:
 * the game runs in real time; ``handle_tool`` returns once the reply has taken effect at its grid point;
 * a decision slower than 90 s ends that game (it keeps its best score so far);
 * each game gets its own seed (``GGA_SEED``) and a wall-clock slice of episode length + 240 s;
-* score = ``game.get_score()`` after ``game.stop()``, clamped to [0, 1].
+* score = ``game.get_score()`` after ``game.stop()``, clamped to [0, 1] -- BUT the participant harness reports no
+  score locally ("Local runs report no score": the score readers live only in Kaggle's scoring container), so it
+  is normally None here and is reported as unavailable, never as 0.  As a rough proxy the summary also keeps the
+  score the agent's coach read off the screen (``coach_score_readings``); only Submit gives the real score.
 """
 from __future__ import annotations
 
@@ -56,9 +59,10 @@ def _seed(gid: str) -> int:
     return zlib.crc32(f"{SEED_SALT}:{gid}".encode()) & 0xFFFFFFFF
 
 
-def _clamp(raw) -> float:
+def _clamp(raw):
+    """Score clamped to [0, 1]; None when the harness reported none (local runs)."""
     if raw is None or (isinstance(raw, float) and math.isnan(raw)):
-        return 0.0
+        return None
     return min(1.0, max(0.0, float(raw)))
 
 
@@ -153,24 +157,35 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
             if isinstance(reading, dict):
                 r["state"] = reading.get("state")
         r["normalized_score"] = _clamp(r["score"])
+        mem = getattr(agent, "mem", None)   # the agent still holds this game's memory until its next step
+        if mem is not None and getattr(mem, "scores", None):
+            r["coach_score_readings"] = list(mem.scores[-8:])
         r["wall_s"] = round(time.monotonic() - t0, 1)
         r["decision_s_mean"] = round(r["decision_s_sum"] / max(1, r["steps"]), 3)
         results.append(r)
         print(f"[local-eval][{gid}] status {r['status']} | steps {r['steps']} | refused {r['action_errors']} "
-              f"| raw {r['score']} | score {r['normalized_score']:.4f} | state {r.get('state')}")
+              f"| score {_fmt(r['normalized_score'])} | coach read {r.get('coach_score_readings', [])[-3:]}")
         _write(out_path, results)
     summary = _write(out_path, results)
-    print("\n[local-eval] per-game scores:")
+    print("\n[local-eval] per-game results (score n/a = the local harness reports none; see coach readings):")
     for r in results:
-        print(f"  {r['game_id']:<24} {r['normalized_score']:.4f}  ({r['status']}, {r['steps']} steps, "
-              f"mean decision {r['decision_s_mean']}s, max {r['decision_s_max']:.2f}s)")
-    print(f"[local-eval] mean over {len(results)} games: {summary['mean_score']:.4f}  -> {out_path}")
+        print(f"  {r['game_id']:<24} score {_fmt(r['normalized_score'])}  ({r['status']}, {r['steps']} steps, "
+              f"mean decision {r['decision_s_mean']}s, max {r['decision_s_max']:.2f}s) "
+              f"coach read: {r.get('coach_score_readings', [])[-2:]}")
+    print(f"[local-eval] mean over games with a score: {_fmt(summary['mean_score'])} "
+          f"({summary['games_with_score']}/{len(results)})  -> {out_path}")
     return summary
 
 
+def _fmt(v) -> str:
+    return "n/a" if v is None else f"{v:.4f}"
+
+
 def _write(out_path, results: list[dict]) -> dict:
-    scores = [r["normalized_score"] for r in results if "normalized_score" in r]
-    summary = {"mean_score": sum(scores) / len(scores) if scores else 0.0,
+    scores = [r["normalized_score"] for r in results if r.get("normalized_score") is not None]
+    summary = {"mean_score": sum(scores) / len(scores) if scores else None,
+               "games_with_score": len(scores),
+               "note": "score None = the local gga harness reports no score; only Submit scores",
                "per_game_scores": {r["game_id"]: r.get("normalized_score") for r in results},
                "per_game_results": results}
     try:

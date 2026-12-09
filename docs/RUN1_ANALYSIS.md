@@ -1,7 +1,10 @@
 # Phân tích lần chạy 1 (Kaggle, Version 3, 4 game mẫu × 10 phút)
 
-Nguồn: `runs_1.zip` (trace của 4 game). File `local_eval.json` (điểm chuẩn hoá) không có trong zip, nên
-điểm bên dưới là số coach tự đọc trên màn hình, không phải điểm chính thức.
+Nguồn: `runs_1.zip` (trace của 4 game) và `local_eval.json`. Trong `local_eval.json`, `score` của cả 4 game là `null`:
+harness `gga` chạy cục bộ không đọc điểm ("Local runs report no score"; bộ đọc điểm chỉ có trong container chấm của
+Kaggle). Bản cũ của `local_eval.py` ghi nhầm `null` thành `0.0`; giờ nó báo `n/a` và lưu kèm số coach đọc được trên
+màn hình (`coach_score_readings`). Điểm trong bảng dưới là số coach đọc, không phải điểm chính thức. Muốn có điểm
+thật thì phải Submit; điểm public là trung bình của 4 game mẫu và 12 game ẩn.
 
 ## Tổng quan
 

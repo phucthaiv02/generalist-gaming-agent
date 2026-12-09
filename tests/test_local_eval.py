@@ -76,4 +76,13 @@ def test_local_eval_plumbing(tmp_path):
         srv.shutdown()
     r = out["per_game_results"][0]
     assert r["status"] == "ok" and r["steps"] >= 10 and r["normalized_score"] == 0.5 and r["action_errors"] == 0
+    FakeGame.get_score = lambda self: None          # what the participant harness returns locally
+    srv, url = start_server()
+    try:
+        out = evaluate(HarnessAgent(HarnessConfig.preset_kaggle(base_url=url, model="mock")), out_path=tmp_path / "e2.json")
+    finally:
+        srv.shutdown()
+    r = out["per_game_results"][0]
+    assert r["normalized_score"] is None and out["mean_score"] is None and out["games_with_score"] == 0
+    assert r.get("coach_score_readings"), "the coach's on-screen score readings are the local proxy"
     assert (tmp_path / "eval.json").exists()

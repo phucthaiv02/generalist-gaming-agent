@@ -89,6 +89,8 @@ controller gánh phần phản xạ nhanh. Nên dùng model nhỏ, `reasoning_ef
    harness `gga` (không dùng server chấm của Kaggle) để chơi lần lượt 4 game mẫu bằng chính agent tổng quát.
    Mỗi game chơi trọn 10 phút, một instance Agent cho cả 4 game, mỗi quyết định tối đa 90 giây, và điểm lấy từ
    `game.get_score()`. Kết quả nằm trong `/kaggle/working/local_eval.json`, cùng báo cáo log và `runs.zip`.
+   Lưu ý: harness cục bộ **không trả điểm** (`score` là `null`, báo là `n/a`). Số tham khảo duy nhất là điểm coach
+   đọc trên màn hình (`coach_score_readings`); điểm thật chỉ có sau khi Submit.
    Lần chạy commit chờ model tối đa `LOCAL_WAIT_S` (45 phút); giới hạn khởi động 15 phút chỉ áp dụng lúc chấm.
 5. Muốn nộp bài thì đặt `MAKE_SUBMITTABLE = True`, chạy lại, rồi Submit từ trình xem version. Lúc chấm, notebook
    luôn khởi động `GGAInferenceServer`.
