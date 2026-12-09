@@ -54,8 +54,13 @@ from pathlib import Path
 NOTEBOOK_START = time.time()
 RERUN = os.getenv('KAGGLE_IS_COMPETITION_RERUN', '').strip().lower() in {'1', 'true'}
 SERVE_DEADLINE_S = 13.5 * 60     # start the GGA server by then, ready or not (hard limit: 15 min)
-SMOKE_TEST = True                # commit run only (never in the rerun): play the 4 sample games
-SMOKE_MINUTES = 3                # per game; 10 = a full game
+LOCAL_EVAL = 'gateway'           # commit run only (never in the rerun):
+                                 #  'gateway': replay of the scoring gateway's loop (gga_harness/local_eval.py) on every
+                                 #             mounted game (the 4 sample games), 10 min each, one Agent instance,
+                                 #             normalized per-game scores in /kaggle/working/local_eval.json
+                                 #  'smoke':   each sample game for SMOKE_MINUTES in a separate gga.game process
+                                 #  'none':    just start the server
+SMOKE_MINUTES = 3
 WORK = Path('/kaggle/working'); WORK.mkdir(parents=True, exist_ok=True)
 
 root = Path('/kaggle/input')
@@ -126,7 +131,7 @@ def sample_games():
         ids = sorted(p.name for p in (harness_root / 'assets').iterdir() if p.is_dir())
     return ids or ['asteroid_capital', 'blarglike', 'cavebots', 'off_line']
 
-if not RERUN and SMOKE_TEST and ok:
+if not RERUN and LOCAL_EVAL == 'smoke' and ok:
     chromium.wait()
     from gga_harness.report import print_report
     for gid in sample_games()[:4]:
@@ -143,8 +148,33 @@ if not RERUN and SMOKE_TEST and ok:
 """
 
 SERVE = """
-# 5. Serve the agent (unconditionally, last cell). In the competition rerun this plays all 32 games.
+# 5. Commit run with LOCAL_EVAL='gateway': play the mounted sample games exactly as the scoring gateway does
+#    (gga_harness/local_eval.py reuses gga_gateway.py: order, seeds, observation serialization, handle_tool,
+#    per-game slices, 90 s decision limit, normalized score), 10 min each, ONE Agent instance for all games.
+#    (GGAInferenceServer.run_local_gateway() only writes a placeholder off a rerun, it plays nothing.)
 chromium.wait()
+if not RERUN and LOCAL_EVAL == 'gateway' and ok:
+    import importlib.util, shutil
+    os.environ.update(GGA_LOG_DIR=str(WORK / 'runs' / 'gateway'), GGA_VERBOSE='1', GGA_HEADLESS='1')
+    spec = importlib.util.spec_from_file_location('local_agent', str(WORK / 'agent.py'))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    local_agent = mod.Agent()
+    from gga_harness.local_eval import evaluate
+    t0 = time.time()
+    try:
+        evaluate(local_agent, out_path=WORK / 'local_eval.json')
+    finally:
+        local_agent.close()
+        print(f'local evaluation finished in {(time.time() - t0) / 60:.1f} min')
+        from gga_harness.report import print_report
+        if (WORK / 'runs').exists():
+            print_report(WORK / 'runs')
+            shutil.make_archive(str(WORK / 'runs'), 'zip', str(WORK / 'runs'))
+    for k in ('GGA_LOG_DIR', 'GGA_VERBOSE'):
+        os.environ.pop(k, None)
+
+# 6. Serve the agent (unconditionally, last). In the competition rerun this plays all 32 games; in a commit run
+#    it writes the placeholder submission.parquet that makes the version submittable.
 from kaggle_evaluation.gga.gga_inference_server import GGAInferenceServer
 server = GGAInferenceServer()
 server.run()
