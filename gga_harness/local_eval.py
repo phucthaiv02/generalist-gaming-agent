@@ -1,59 +1,98 @@
-"""Play the mounted games the way the competition scores them, inside a notebook commit run.
+"""Local evaluation on the mounted games with the GGA harness itself (``gga.game.Game``), no Kaggle scoring
+server (no ``kaggle_evaluation`` import, no inference server, no gateway).
 
-``GGAInferenceServer.run_local_gateway()`` only writes a placeholder submission off a rerun, so this module
-replays the scoring loop of ``kaggle_evaluation/gga/gga_gateway.py`` (``GGAGateway``) in-process, reusing the
-gateway's own functions wherever they exist:
-
-* game order: ``_evaluation_order``; per-game seed: ``_game_seed`` exported as ``GGA_SEED`` before ``Game()``
-* per-game wall-clock slice: the game's own minutes + ``PER_GAME_SLACK_S``, passed as ``wall_s``
-* each turn: ``_serialize_observation`` (strips identifying info for unpublished games) ->
-  the inference server's ``_reconstruct_observation`` / ``_reconstruct_tools`` -> ``agent.step`` ->
-  ``_action_reply`` -> ``_parse_action`` -> ``game.handle_tool`` (blocks until the reply's grid point)
-* a decision slower than ``DECISION_LIMIT_S`` ends the game, as the relay would
-* scoring: ``_stop_and_score`` then ``_leaderboard_score`` (already-normalised score clamped to [0, 1])
-* ONE agent instance plays every game back to back, as in the rerun
-
-What differs from the rerun: no gRPC relay between the processes (slightly less latency), and the
-participant dataset mounts only the 4 published sample games.
+Conditions follow the published rules and the gateway's documented behaviour:
+* every game for its own episode length (10 min), one after another, with ONE agent instance;
+* the game runs in real time; ``handle_tool`` returns once the reply has taken effect at its grid point;
+* a decision slower than 90 s ends that game (it keeps its best score so far);
+* each game gets its own seed (``GGA_SEED``) and a wall-clock slice of episode length + 240 s;
+* score = ``game.get_score()`` after ``game.stop()``, clamped to [0, 1].
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+import sys
 import time
 import traceback
+import zlib
 from pathlib import Path
 from typing import Any
+
+DECISION_LIMIT_S = 90
+SLACK_S = 240
+SEED_SALT = "gga-local-eval"
+
+
+def find_root() -> Path:
+    env = os.environ.get("GGA_ROOT")
+    if env and (Path(env) / "gga" / "protocol.py").is_file():
+        return Path(env)
+    for base in (Path("/kaggle/input"), Path.cwd()):
+        if base.is_dir():
+            roots = sorted({p.parent for p in base.rglob("games.json") if (p.parent / "gga" / "protocol.py").is_file()})
+            if roots:
+                return roots[0]
+    raise FileNotFoundError("GGA harness not found: set GGA_ROOT to the folder holding gga/ and games.json")
+
+
+def _import_gga(root: Path):
+    s = str(root)
+    if s in sys.path:
+        sys.path.remove(s)
+    sys.path.insert(0, s)
+    from gga.game import Game
+    from gga.spec import load_games
+    return Game, load_games
+
+
+def _order(ids) -> list[str]:
+    return sorted(ids, key=lambda g: hashlib.sha256(f"order:{g}".encode()).hexdigest())
+
+
+def _seed(gid: str) -> int:
+    return zlib.crc32(f"{SEED_SALT}:{gid}".encode()) & 0xFFFFFFFF
+
+
+def _clamp(raw) -> float:
+    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+        return 0.0
+    return min(1.0, max(0.0, float(raw)))
+
+
+def _jsonable(params: Any) -> dict:
+    """The params the harness will accept: a JSON object with string keys (else skip)."""
+    if not isinstance(params, dict):
+        raise TypeError("Action.params must be a dict")
+    return json.loads(json.dumps(params))
 
 
 def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | None = None,
              out_path: str | Path = "/kaggle/working/local_eval.json") -> dict:
-    from kaggle_evaluation.gga import gga_gateway as gw
-    from kaggle_evaluation.gga import gga_inference_server as srv
-
-    root = gw._find_gga_root()
-    Game, load_games = gw._import_gga(root)
+    root = find_root()
+    Game, load_games = _import_gga(root)
     games = load_games()
-    ids = game_ids or gw._evaluation_order(games)
+    ids = game_ids or _order(games)
     print(f"[local-eval] {len(ids)} games from {root}: {ids}")
     results: list[dict] = []
     for idx, gid in enumerate(ids):
         spec = games[gid]
-        mins = float(minutes) if minutes else float(spec.minutes)
-        slice_s = mins * 60.0 + gw.PER_GAME_SLACK_S
-        seed = gw._game_seed(gid)
-        result: dict[str, Any] = {"game_id": gid, "title": getattr(spec, "title", None), "genre": getattr(spec, "genre", None),
-                                  "split": getattr(spec, "split", None), "minutes": mins, "seed": seed, "score": None,
-                                  "steps": 0, "status": "error", "action_errors": 0, "dropped": 0,
-                                  "decision_s_max": 0.0, "decision_s_sum": 0.0, "agent_exceptions": 0}
-        print(f"\n[local-eval] game {idx + 1}/{len(ids)}: {gid} ({result['title']}, {result['genre']}) {mins:.0f} min")
-        os.environ["GGA_SEED"] = str(seed)
+        mins = float(minutes) if minutes else float(getattr(spec, "minutes", 10.0))
+        slice_s = mins * 60.0 + SLACK_S
+        r: dict[str, Any] = {"game_id": gid, "title": getattr(spec, "title", None), "genre": getattr(spec, "genre", None),
+                             "minutes": mins, "seed": _seed(gid), "score": None, "steps": 0, "status": "error",
+                             "action_errors": 0, "dropped": 0, "agent_exceptions": 0,
+                             "decision_s_max": 0.0, "decision_s_sum": 0.0}
+        print(f"\n[local-eval] game {idx + 1}/{len(ids)}: {gid} ({r['title']}, {r['genre']}) {mins:.0f} min")
+        os.environ["GGA_SEED"] = str(r["seed"])
         os.environ.pop("GGA_BASELINE_SEED", None)
         game = Game(gid)
         t0 = time.monotonic()
         try:
             game.initialize({"minutes": mins, "wall_s": slice_s})
-            tools = gw._serialize_tools(game.tools())
+            tools = game.tools()
             while not game.is_terminal():
                 if time.monotonic() - t0 >= slice_s:
                     print(f"[local-eval][{gid}] wall-clock slice reached")
@@ -66,51 +105,62 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
                     raise
                 if game.is_terminal():
                     break
-                obs_dict = gw._serialize_observation(obs, game_id=gid, published=spec.published)
                 d0 = time.monotonic()
                 try:
-                    reply = srv._action_reply(agent.step(srv._reconstruct_observation(obs_dict),
-                                                         srv._reconstruct_tools(tools)))
-                except Exception as exc:  # the inference server answers an agent exception with skip
-                    result["agent_exceptions"] += 1
+                    action = agent.step(obs, tools)
+                    tool, params = str(action.tool), _jsonable(action.params)
+                except Exception as exc:  # an agent exception plays skip
+                    r["agent_exceptions"] += 1
                     print(f"[local-eval][{gid}] agent error: {exc!r}")
-                    reply = {"tool": "skip", "params": {}}
+                    tool, params = "skip", {}
                 dt = time.monotonic() - d0
-                result["decision_s_max"] = max(result["decision_s_max"], dt)
-                result["decision_s_sum"] += dt
-                if dt > gw.DECISION_LIMIT_S:
-                    result["agent_error"] = f"decision took {dt:.0f}s > {gw.DECISION_LIMIT_S}s"
-                    print(f"[local-eval][{gid}] {result['agent_error']}: the game ends here, as in scoring")
+                r["decision_s_max"] = max(r["decision_s_max"], dt)
+                r["decision_s_sum"] += dt
+                if dt > DECISION_LIMIT_S:
+                    r["agent_error"] = f"decision took {dt:.0f}s > {DECISION_LIMIT_S}s"
+                    print(f"[local-eval][{gid}] {r['agent_error']}: the game ends here")
                     break
-                tool, params = gw._parse_action(reply)
-                res = game.handle_tool(tool, params)
-                result["steps"] += 1
+                res = game.handle_tool(tool, params) or {}
+                r["steps"] += 1
                 if not res.get("ok", False):
                     err = res.get("error")
                     if err != "episode is stopped" and not str(err).startswith("the episode deadline ("):
-                        result["action_errors"] += 1
-                        if result["action_errors"] <= 3:
-                            print(f"[local-eval][{gid}] action refused at step {result['steps']}: {err}")
+                        r["action_errors"] += 1
+                        if r["action_errors"] <= 3:
+                            print(f"[local-eval][{gid}] action refused at step {r['steps']}: {err}")
                 if res.get("dropped"):
-                    result["dropped"] += 1
-            driver_error = getattr(game, "driver_error", None)
-            if driver_error:
-                raise RuntimeError(f"the game failed: {driver_error}")
-            result["status"] = "ok"
+                    r["dropped"] += 1
+            if getattr(game, "driver_error", None):
+                raise RuntimeError(f"the game failed: {game.driver_error}")
+            r["status"] = "ok"
         except Exception as exc:  # noqa: BLE001
-            result["status"] = f"error: {exc}"
+            r["status"] = f"error: {exc}"
             print(f"[local-eval][{gid}] episode error:\n{traceback.format_exc()}")
         finally:
-            gw.GGAGateway._stop_and_score(game, gid, result)
-        result["normalized_score"] = gw._leaderboard_score(result["score"])
-        result["wall_s"] = round(time.monotonic() - t0, 1)
-        result["decision_s_mean"] = round(result["decision_s_sum"] / max(1, result["steps"]), 3)
-        results.append(result)
-        print(f"[local-eval][{gid}] status {result['status']} | steps {result['steps']} | refused {result['action_errors']} "
-              f"| raw {result['score']} | normalized {result['normalized_score']:.4f} | state {result.get('state')}")
+            try:
+                r["game_elapsed_s"] = getattr(game, "elapsed_s", None)
+            except Exception:
+                pass
+            try:
+                game.stop()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[local-eval][{gid}] stop() failed: {exc!r}")
+            try:
+                r["score"] = game.get_score()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[local-eval][{gid}] score read failed: {exc!r}")
+            reading = getattr(game, "reading", None)
+            if isinstance(reading, dict):
+                r["state"] = reading.get("state")
+        r["normalized_score"] = _clamp(r["score"])
+        r["wall_s"] = round(time.monotonic() - t0, 1)
+        r["decision_s_mean"] = round(r["decision_s_sum"] / max(1, r["steps"]), 3)
+        results.append(r)
+        print(f"[local-eval][{gid}] status {r['status']} | steps {r['steps']} | refused {r['action_errors']} "
+              f"| raw {r['score']} | score {r['normalized_score']:.4f} | state {r.get('state')}")
         _write(out_path, results)
     summary = _write(out_path, results)
-    print("\n[local-eval] per-game normalized scores:")
+    print("\n[local-eval] per-game scores:")
     for r in results:
         print(f"  {r['game_id']:<24} {r['normalized_score']:.4f}  ({r['status']}, {r['steps']} steps, "
               f"mean decision {r['decision_s_mean']}s, max {r['decision_s_max']:.2f}s)")

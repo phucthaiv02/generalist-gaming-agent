@@ -1,5 +1,5 @@
-"""Plumbing test for local_eval with stand-ins for the competition modules (the real ones ship only
-with the Kaggle dataset).  The stand-ins copy the signatures local_eval relies on."""
+"""Plumbing test for local_eval with a stand-in for the gga harness (the real one ships only with the
+Kaggle dataset)."""
 import io
 import os
 import sys
@@ -50,38 +50,21 @@ class FakeGame:
     elapsed_s = 0.0
 
 
-def _install_fakes():
-    gw = types.ModuleType("kaggle_evaluation.gga.gga_gateway")
-    gw.PER_GAME_SLACK_S, gw.DECISION_LIMIT_S = 240, 90
-    gw._find_gga_root = lambda: "/fake"
-    gw._import_gga = lambda root: (FakeGame, lambda: {"g1": types.SimpleNamespace(minutes=0.05, published=True, title="T", genre="G", split="public")})
-    gw._evaluation_order = lambda games: sorted(games)
-    gw._game_seed = lambda gid: 7
-    gw._serialize_tools = lambda tools: [{"name": t.name, "description": t.description, "parameters": t.parameters} for t in tools]
-    gw._serialize_observation = lambda obs, game_id=None, published=False: dict(obs.__dict__)
-    gw._parse_action = lambda r: (r.get("tool", "skip"), r.get("params") or {})
-    gw._leaderboard_score = lambda raw: 0.0 if raw is None else min(1.0, max(0.0, raw))
-
-    class GGAGateway:
-        @staticmethod
-        def _stop_and_score(game, gid, result):
-            game.stop()
-            result["score"] = game.get_score()
-            result["state"] = game.reading.get("state")
-    gw.GGAGateway = GGAGateway
-    srv = types.ModuleType("kaggle_evaluation.gga.gga_inference_server")
-    srv._reconstruct_observation = lambda d: FakeObs(**d)
-    srv._reconstruct_tools = lambda ts: ts
-    srv._action_reply = lambda a: {"tool": a.tool, "params": a.params}
-    pkg, sub = types.ModuleType("kaggle_evaluation"), types.ModuleType("kaggle_evaluation.gga")
-    sub.gga_gateway, sub.gga_inference_server = gw, srv
-    pkg.gga = sub
-    sys.modules.update({"kaggle_evaluation": pkg, "kaggle_evaluation.gga": sub,
-                        "kaggle_evaluation.gga.gga_gateway": gw, "kaggle_evaluation.gga.gga_inference_server": srv})
+def _install_fakes(tmp_path):
+    (tmp_path / "gga").mkdir()
+    (tmp_path / "gga" / "protocol.py").write_text("")
+    (tmp_path / "games.json").write_text("{}")
+    os.environ["GGA_ROOT"] = str(tmp_path)
+    pkg = types.ModuleType("gga")
+    game_mod, spec_mod = types.ModuleType("gga.game"), types.ModuleType("gga.spec")
+    game_mod.Game = FakeGame
+    spec_mod.load_games = lambda: {"g1": types.SimpleNamespace(minutes=0.05, published=True, title="T", genre="G")}
+    pkg.game, pkg.spec = game_mod, spec_mod
+    sys.modules.update({"gga": pkg, "gga.game": game_mod, "gga.spec": spec_mod})
 
 
 def test_local_eval_plumbing(tmp_path):
-    _install_fakes()
+    _install_fakes(tmp_path)
     from gga_harness import HarnessAgent, HarnessConfig
     from gga_harness.local_eval import evaluate
     from mock_llm import start_server

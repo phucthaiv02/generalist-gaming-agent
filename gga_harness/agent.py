@@ -463,8 +463,9 @@ class HarnessAgent:
         self.actor_worker.submit(self.actor_client.chat, msgs, stop=["\n"], tag=self.epoch, started=el)
 
     def _brief(self, info) -> str:
-        parts = [f"{k.capitalize()}: {info[k]}" for k in ("title", "genre") if info.get(k)]
-        parts.append(f"Brief: {info.get('description', '')}")
+        # Deliberately ignores title / genre / game_id: only the 4 published sample games carry them, and the
+        # agent must play those exactly as it plays the hidden ones.
+        parts = [f"Brief: {info.get('description', '')}"]
         parts.append(f"Controls: {info.get('controls', '')}")
         return "\n".join(parts)
 

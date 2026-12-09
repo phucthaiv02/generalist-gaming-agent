@@ -85,11 +85,13 @@ controller gánh phần phản xạ nhanh. Nên dùng model nhỏ, `reasoning_ef
    * Model `dfranzen/albucino-qwen3-8-flash-next-drafter` (không bắt buộc, giải mã nhanh 2–3 lần)
    * Không bắt buộc: output của notebook `ozertuu/gga-sglang-cache-builder` (`sgl-intel-prebuilt.tar*`) để khởi động nhanh hơn
 3. Accelerator **GPU RTX Pro 6000**, Internet **off**.
-4. Save & Run All. Ở lần chạy commit (không phải lúc chấm), notebook chơi lần lượt 4 game mẫu bằng chính agent tổng quát
-   (`SMOKE_TEST = True`, mỗi game `SMOKE_MINUTES = 3`; đặt 10 nếu muốn chơi trọn game), in báo cáo từng game và
-   lưu `runs.zip`. Harness cục bộ của GGA **không trả điểm**: điểm thật chỉ có sau khi Submit, và điểm public
-   là trung bình của 16 game (4 game mẫu cộng 12 game ẩn).
-5. Submit từ trình xem version.
+4. Save & Run All. Ở lần chạy commit (không phải lúc chấm), với `LOCAL_EVAL = 'local'`, notebook dùng trực tiếp
+   harness `gga` (không dùng server chấm của Kaggle) để chơi lần lượt 4 game mẫu bằng chính agent tổng quát.
+   Mỗi game chơi trọn 10 phút, một instance Agent cho cả 4 game, mỗi quyết định tối đa 90 giây, và điểm lấy từ
+   `game.get_score()`. Kết quả nằm trong `/kaggle/working/local_eval.json`, cùng báo cáo log và `runs.zip`.
+   Lần chạy commit chờ model tối đa `LOCAL_WAIT_S` (45 phút); giới hạn khởi động 15 phút chỉ áp dụng lúc chấm.
+5. Muốn nộp bài thì đặt `MAKE_SUBMITTABLE = True`, chạy lại, rồi Submit từ trình xem version. Lúc chấm, notebook
+   luôn khởi động `GGAInferenceServer`.
 
 Notebook cài và khởi động server ở chế độ nền. Ô cuối luôn gọi `GGAInferenceServer().run()` trước mốc
 13,5 phút (giới hạn khởi động là 15 phút). Nếu model chưa sẵn sàng, agent chơi các probe chung cho tới khi model trả lời.
