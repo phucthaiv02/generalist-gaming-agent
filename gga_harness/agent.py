@@ -1,0 +1,632 @@
+"""HarnessAgent: the GGA ``Agent`` built from ARC-AGI-3 harness ideas, adapted to real time.
+
+``step()`` is called at every decision point (every 200 ms of game time) and never waits for a model:
+the actor and the coach run on background threads, and while they think the running input program
+keeps playing (``skip``).  No game-specific code: every game, including the four sample games, is
+played by the same general loop.
+"""
+from __future__ import annotations
+
+import io
+import re
+import time
+from collections import deque
+
+import numpy as np
+from PIL import Image
+
+from . import perception as P
+from .coach import Conversation, coach_call, parse_fields
+from .commands import Compiler, fmt_program, norm_key, parse_program, uses_mouse
+from .compat import Action, ToolTable, jpeg_bytes, obs_get, refusal_text, was_restarted
+from .config import HarnessConfig
+from .controller import Controller, compile_controller, dry_run
+from .llm import ChatClient, Worker, user_message
+from .memory import GameMemory, RunMemory
+from .prompts import RECONSIDER, REFLECT, SYSTEM_ACT, SYSTEM_COACH
+from .sandbox import extract_code
+
+# generic probes for a screen that ignores the model's inputs (menus, focus, game over) - not game specific
+UNSTICK = ["click 500 500", "tap Enter", "tap Space", "click 500 620", "click 500 760", "tap ArrowDown; tap Enter",
+           "click 500 380", "hold ArrowRight 600; tap ArrowUp", "click 500 880", "click 320 500"]
+MENU_RE = re.compile(r"title|menu|start screen|splash|press (any key|a key|space|enter|start)|"
+                     r"click (to |on )?(start|play|begin|continue)|tap to (start|play)|play button|start button|"
+                     r"game ?over|you (died|lose|lost)|try again|retry|continue\?|paused|level (complete|cleared|select)|"
+                     r"stage clear|victory|you win|dialog|pop-?up|modal|enter (your )?name|loading", re.I)
+TURN_SETTLE_S = 0.8
+TURN_SETTLE_MAX_S = 3.0
+
+
+class HarnessAgent:
+    def __init__(self, config: HarnessConfig | None = None):
+        self.cfg = config or HarnessConfig.from_env()
+        self.actor_client = ChatClient(self.cfg.actor)
+        self.coach_client = ChatClient(self.cfg.coach)
+        self.actor_worker = Worker()
+        self.coach_worker = Worker()
+        self.run = RunMemory(self.cfg.lessons_max)
+        self.table, self._tools_id = ToolTable([]), None
+        self.game_index = 0
+        self.epoch = 0
+        self.last_el = float("inf")
+        self.desc = None
+        self.model_ready = False
+        self.errors_in_row = 0
+        self._health_t = 0.0
+        self._new_game(first=True)
+
+    # =========================================================================================
+    # per-game state
+    # =========================================================================================
+    def _new_game(self, first: bool = False) -> None:
+        if not first:
+            self.mem.event(self.last_el if self.last_el != float("inf") else 0.0, "game ended")
+            self.mem.close()
+            self.game_index += 1
+            self.run.games += 1
+            if self.cfg.verbose:
+                print(f"[gga] game {self.game_index} starts | actor {self.actor_client.stats.summary()} "
+                      f"| coach {self.coach_client.stats.summary()} | lessons {len(self.run.lessons)}")
+        self.epoch += 1
+        self.mem = GameMemory(self.game_index, self.cfg.log_dir)
+        self.crop = P.Cropper(self.cfg.crop)
+        self.tracker = P.Tracker()
+        self.convo = Conversation()
+        self.notes = ""
+        self.frames: deque = deque(maxlen=48)          # (t, jpeg bytes)
+        self.ctl_samples: deque = deque(maxlen=3)
+        self.ctl_view_now = None
+        self.prev_small = None
+        self.prev_small_before = None
+        self.big_before = None
+        self.run_entry = None
+        self.next_entry = None
+        self.commit_until = -1.0
+        self.lat_est = 0.4
+        self.win_active = 0.0
+        self.frozen = 0
+        self.pointer = None
+        self.use_sequence = True
+        self.seq_refusals = 0
+        self.last_tool = None
+        self.mode = ""
+        self.unstick_i = 0
+        self.coach_t = None                            # game time of the last coach request
+        self.coach_fresh = False                       # no scene change since that request
+        self.coach_replies = 0
+        self.reflected = False
+        self.reconsider_t = -1e9
+        self.ctl: Controller | None = None
+        self.ctl_note = ""
+        self.ctl_prev = self.ctl_cur = None
+        self.turn_hold, self.turn_ops, self.turn_until, self.turn_still = False, None, None, 0
+        self.probe_queue = None
+        self.probe_t0 = None
+        self.last_good = None
+        self.last_prog_s = 0.0
+        self._warm_t = -1e9
+
+    # =========================================================================================
+    # public interface
+    # =========================================================================================
+    def step(self, obs, tools):
+        try:
+            return self._step(obs, tools)
+        except Exception as e:  # never crash the game loop
+            print("[gga] agent error:", repr(e)[:300])
+            return Action("skip")
+
+    def close(self) -> None:
+        self.mem.close()
+
+    def _model_error(self, who: str, err: Exception) -> None:
+        """After repeated failures, go back to polling the server's health (it may be restarting)."""
+        self.errors_in_row += 1
+        print(f"[gga] {who} error ({self.errors_in_row} in a row):", repr(err)[:200])
+        if self.errors_in_row >= 3 and not (self.actor_client.health() and self.coach_client.health()):
+            self.model_ready = False
+            self.errors_in_row = 0
+
+    # =========================================================================================
+    # core loop
+    # =========================================================================================
+    def _step(self, obs, tools):
+        el = float(obs_get(obs, "elapsed_s", 0.0) or 0.0)
+        info = obs_get(obs, "info", None) or {}
+        desc = str(info.get("description", ""))
+        receipt = obs_get(obs, "last_action", None)
+        if was_restarted(receipt) or el < self.last_el - 0.5 or (self.desc is not None and desc != self.desc):
+            if self.desc is not None:
+                self._new_game()
+        self.desc = desc
+        self.last_el = el
+        if id(tools) != self._tools_id:
+            self.table, self._tools_id = ToolTable(tools), id(tools)
+
+        jpeg = obs_get(obs, "image")
+        frame = Image.open(io.BytesIO(jpeg)).convert("RGB")
+        W = int(info.get("width") or frame.size[0])
+        H = int(info.get("height") or frame.size[1])
+
+        # --- change in the interval that just ended, credited to the program that ran in it -------
+        small = P.small_gray(frame)
+        self.prev_small_before = self.prev_small
+        delta = P.mean_change(self.prev_small, small)
+        motion = 0.0
+        recent = list(obs_get(obs, "frames", None) or [])
+        if len(recent) >= 2:
+            a, b = jpeg_bytes(recent[0]), jpeg_bytes(recent[-1])
+            if a and b:
+                motion = P.mean_change(P.small_gray(Image.open(io.BytesIO(a))), P.small_gray(Image.open(io.BytesIO(b))))
+        active = max(delta, motion) if self.prev_small is not None else 1.0
+        if self.run_entry is not None and self.prev_small is not None:
+            e = self.run_entry
+            e["change"] = round(max(e["change"] or 0.0, delta), 4)
+            e["active"] = round(max(e["active"], active), 4)
+        held = self.run_entry["cmd"] if self.run_entry is not None and el - self.run_entry["t"] < 2.0 else None
+        if self.next_entry is not None:   # a reply takes effect at the next observation's decision point
+            self.run_entry, self.next_entry = self.next_entry, None
+            self.lat_est = min(5.0, max(0.2, 0.7 * self.lat_est + 0.3 * (el - self.run_entry["t"])))
+            self.commit_until = el + self.run_entry.pop("_commit", 0.0)
+        self.win_active = max(self.win_active, active)
+        self.turn_still = self.turn_still + 1 if active < self.cfg.frozen_eps else 0
+        self.prev_small = small
+        skey = P.screen_key(small)
+
+        refused = refusal_text(receipt)
+        if refused:
+            if self.run_entry is not None:
+                self.run_entry["refused"] = refused
+            if self.last_tool == "sequence":
+                self.seq_refusals += 1
+                if self.seq_refusals >= 3:
+                    self.use_sequence = False
+        elif self.last_tool == "sequence":
+            self.seq_refusals = 0
+
+        self.crop.update(frame, W, H)
+        scene = self.prev_small_before is not None and delta > self.cfg.big_change
+        if scene:
+            self.coach_fresh = False
+            if self.run_entry is not None:
+                self.run_entry["scene"] = True
+            if self.frames and len(self.mem.log) > 2:
+                self.big_before = (self.frames[-1][0], self.frames[-1][1], el)
+            self.mem.event(el, f"screen changed completely ({100 * delta:.0f}%)")
+        self.frames.append((el, jpeg))
+        try:
+            self.ctl_view_now = P.ctl_view(frame, self.crop.fbox)
+            self.ctl_samples.append((el, self.ctl_view_now))
+            self.tracker.update(self.ctl_view_now, el, held, scene_change=scene)
+            if self.tracker.prev is not None and not P.still(self.tracker.view, self.tracker.prev):
+                px_active = 2 * self.cfg.frozen_eps
+                self.win_active = max(self.win_active, px_active)
+                if self.run_entry is not None:
+                    self.run_entry["active"] = round(max(self.run_entry["active"], px_active), 4)
+                self.turn_still = 0
+        except Exception as e:  # noqa: BLE001
+            print("[gga] tracker error:", repr(e)[:160])
+            self.ctl_view_now = None
+
+        # --- model availability (local server may still be loading) --------------------------
+        if not self.model_ready:
+            if time.time() - self._health_t > 3.0:
+                self._health_t = time.time()
+                self.model_ready = self.actor_client.health() and self.coach_client.health()
+            if not self.model_ready:
+                self.mode = "no-model"
+                if el + self.lat_est < self.commit_until or el - self._warm_t < 1.0:
+                    return Action("skip")
+                self._warm_t = el
+                text = UNSTICK[self.unstick_i % len(UNSTICK)]
+                self.unstick_i += 1
+                return self._send(parse_program(text), W, H, el, skey, "unstick")
+
+        # --- coach: collect a finished reply, start a new one when needed ----------------------
+        self._poll_coach(el)
+        if self._coach_due(el, delta, info) and not self.coach_worker.busy():
+            self._start_coach(info, el, refused)
+
+        # --- fast tier, in priority order ------------------------------------------------------
+        if self.ctl is not None and self.ctl.on:
+            act = self._ctl_step(el, delta, refused, W, H, skey)
+            if act is not None:
+                return act
+
+        if self.turn_hold and not (self.ctl is not None and self.ctl.on):
+            if self.coach_t is not None and el - self.coach_t > self.cfg.coach_stale_s + 15:
+                self.turn_hold, self.turn_ops = False, None
+            elif self.turn_ops:
+                ops, self.turn_ops = self.turn_ops, None
+                self.mode = "turn"
+                act = self._send(ops, W, H, el, skey, "coach")
+                self.turn_until = el + self.lat_est + self.last_prog_s + TURN_SETTLE_S
+                return act
+            else:
+                self.mode = "turn-wait"
+                return Action("skip")
+
+        if self.run_entry is not None and el + self.lat_est < self.commit_until - 0.05 and not scene and not refused:
+            self.mode = "commit"
+            return Action("skip")
+
+        probe = self._probe_next(info, el)
+        if probe is not None:
+            return self._send(probe, W, H, el, skey, "probe")
+
+        if not self.cfg.actor_enabled:
+            return Action("skip")
+        got = self.actor_worker.take()
+        if got is not None:
+            res, err, tag, started = got
+            # frozen = actor replies in a row during which the screen did not change at all
+            self.frozen = self.frozen + 1 if self.win_active < self.cfg.frozen_eps else 0
+            self.win_active = 0.0
+            if err is not None:
+                self._model_error("actor", err)
+            elif self.frozen >= 6 and self.frozen % 2 == 0 and (MENU_RE.search(self._screen_line()) or self.frozen % 8 == 0):
+                self.mode = "unstick"     # generic probes for screens that ignore the model's inputs
+                text = UNSTICK[self.unstick_i % len(UNSTICK)]
+                self.unstick_i += 1
+                return self._send(parse_program(text), W, H, el, skey, "unstick")
+            elif tag == self.epoch:
+                self.errors_in_row = 0
+                ops = parse_program(res.text)
+                self.mode = "act"
+                if not ops and self.frozen < 3 and self.last_good:
+                    ops, self.mode = self.last_good, "repeat"
+                if ops:
+                    return self._send(ops, W, H, el, skey, "actor")
+        if not self.actor_worker.busy():
+            self._start_actor(frame, info, el, refused, skey)
+        self.mode = "think"
+        return Action("skip")
+
+    # =========================================================================================
+    # sending inputs
+    # =========================================================================================
+    def _send(self, ops, W, H, el, skey, src):
+        comp = Compiler(W, H, self.table, self.pointer, self.crop.box, self.cfg.trail_hold_ms, self.cfg.max_program_ms)
+        action = comp.compile(ops, self.use_sequence)
+        self.last_prog_s = comp.committed_ms / 1000.0
+        self.pointer = (comp.px, comp.py)
+        self.last_tool = action.tool
+        cmd = fmt_program(ops) or "skip"
+        e = self.mem.add_input(el, cmd, src, skey if ops else None)
+        e["_commit"] = min(self.last_prog_s, self.cfg.commit_max_s) if action.tool == "sequence" else 0.0
+        if src in ("actor", "coach") and ops:
+            e["_ops"] = ops
+        if self.run_entry is not None and self.run_entry.get("_ops") and (self.run_entry["active"] >= self.cfg.frozen_eps):
+            self.last_good = self.run_entry["_ops"]
+        self.next_entry = e
+        self.mem.trace("input", t=el, src=src, cmd=cmd, tool=action.tool, mode=self.mode)
+        return action
+
+    # =========================================================================================
+    # start-of-game probe: try each control named in the brief once, so the first coach reply
+    # already sees what each input does (affordance discovery, like the ARC-AGI-3 agents' first moves)
+    # =========================================================================================
+    def _probe_next(self, info, el):
+        if not self.cfg.probe_enabled or self.coach_replies > 0:
+            return None
+        if self.probe_queue is None:
+            self.probe_queue = self._probe_plan(info)
+            self.probe_t0 = el
+        if not self.probe_queue or el - self.probe_t0 > self.cfg.probe_max_s:
+            self.probe_queue = []
+            return None
+        return parse_program(self.probe_queue.pop(0))
+
+    @staticmethod
+    def _probe_plan(info) -> list[str]:
+        text = f"{info.get('controls', '')} {info.get('description', '')}"
+        keys: list[str] = []
+        if re.search(r"\barrow", text, re.I):
+            keys += ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]
+        if re.search(r"\bwasd\b", text, re.I):
+            keys += [k for k in "wasd" if k not in keys]
+        for tok in re.split(r"[\s,/;:()\[\]]+", text):
+            if not tok or len(tok) > 12:
+                continue
+            k = norm_key(tok)
+            if k and (len(k) > 1 or (len(tok) == 1 and tok.isupper())) and k not in keys:
+                keys.append(k)
+        plan = []
+        if re.search(r"mouse|click|tap|drag|aim|cursor|point", text, re.I) or not keys:
+            plan.append("click 500 500")
+        for k in keys[:7]:
+            plan.append(f"hold {k} 250; wait 150")
+        return plan
+
+    # =========================================================================================
+    # actor
+    # =========================================================================================
+    def _start_actor(self, frame, info, el, refused, skey) -> None:
+        img = P.model_view(frame, self.crop.fbox, self.cfg.img_side, self.cfg.upscale_to, self.cfg.grid_overlay)
+        msgs = [{"role": "system", "content": SYSTEM_ACT},
+                user_message([img], self._act_prompt(info, el, refused, skey), self.cfg.jpeg_quality)]
+        self.actor_worker.submit(self.actor_client.chat, msgs, stop=["\n"], tag=self.epoch, started=el)
+
+    def _brief(self, info) -> str:
+        parts = [f"{k.capitalize()}: {info[k]}" for k in ("title", "genre") if info.get(k)]
+        parts.append(f"Brief: {info.get('description', '')}")
+        parts.append(f"Controls: {info.get('controls', '')}")
+        return "\n".join(parts)
+
+    def _time(self, info, el) -> str:
+        rem = info.get("remaining_s")
+        return f"Game time: {el:.0f} s played" + (f", {float(rem):.0f} s left." if rem is not None else ".")
+
+    def _log_text(self, n: int) -> str:
+        rows = []
+        for e in self.mem.recent(n):
+            ch = "not seen yet" if e["change"] is None else f"{100 * e['change']:.1f}%"
+            extra = f" REFUSED: {e['refused'][:60]}" if e["refused"] else ""
+            rows.append(f"  t={e['t']:.0f}s [{e['src']}]: {e['cmd'][:90]} -> screen change: {ch}{extra}")
+        return "\n".join(rows) if rows else "  (none yet)"
+
+    def _looping(self) -> bool:
+        last = self.mem.recent(4)
+        if len(last) < 4 or len({e["cmd"] for e in last}) != 1:
+            return False
+        ch = [e["change"] for e in last if e["change"] is not None]
+        return bool(ch) and max(ch) < 0.02
+
+    def _warnings(self, refused, skey) -> str:
+        w = []
+        if refused:
+            w.append(f"The game refused your previous input: {refused}")
+        if self.frozen >= 3:
+            w.append(f"The screen has not changed for {self.frozen} replies: your inputs are not working. "
+                     "Try something different (click a visible button, Enter, Space, other keys).")
+        if self._looping():
+            w.append("You repeated the same input 4 times with almost no effect. Change it.")
+        dead = self.mem.dead_inputs(skey)
+        if dead:
+            w.append("On this screen these inputs did nothing: " + " | ".join(d[:60] for d in dead))
+        return "\n".join(w)
+
+    def _act_prompt(self, info, el, refused, skey) -> str:
+        text = [self._brief(info), self._time(info, el)]
+        if self.notes:
+            text.append("NOTES from your coach:\n" + self.notes)
+        text.append("Recent inputs (oldest first):\n" + self._log_text(4))
+        w = self._warnings(refused, skey)
+        if w:
+            text.append("WARNING: " + w)
+        text.append("The screenshot is NOW. Your commands:")
+        return "\n".join(text)
+
+    def _screen_line(self) -> str:
+        return next((l for l in self.notes.splitlines() if l.upper().startswith("SCREEN")), "")
+
+    # =========================================================================================
+    # coach
+    # =========================================================================================
+    def _coach_due(self, el, delta, info) -> bool:
+        if self.coach_t is None:   # first request once the start-of-game probe has run
+            return not self.cfg.probe_enabled or self.probe_queue == []
+        since = el - self.coach_t
+        rem = info.get("remaining_s")
+        if not self.reflected and rem is not None and float(rem) < 25:
+            return True
+        if self.turn_hold and not (self.ctl is not None and self.ctl.on):
+            return (self.turn_ops is None and self.turn_until is not None and el >= self.turn_until
+                    and (self.turn_still >= 3 or el >= self.turn_until + TURN_SETTLE_MAX_S))
+        every = self.cfg.coach_every_ctl_s if self.ctl is not None and self.ctl.on else self.cfg.coach_every_s
+        gap = self.cfg.coach_min_gap_s
+        return (since >= every or (since >= gap and (self.frozen >= 3 or delta > self.cfg.big_change or self._looping())))
+
+    def _plan_images(self, el) -> list:
+        frames = list(self.frames)
+        now = frames[-1]
+        chosen = []
+        for age in (8.0, 3.0):
+            older = [f for f in frames[:-1] if f[0] <= el - age + 0.6]
+            if older and all(older[-1][0] != c[0] for c in chosen):
+                chosen.append(older[-1])
+        return [(t, self._view_jpeg(j)) for t, j in chosen + [now]]
+
+    def _view_jpeg(self, j: bytes) -> Image.Image:
+        return P.model_view(Image.open(io.BytesIO(j)).convert("RGB"), self.crop.fbox, self.cfg.img_side,
+                            self.cfg.upscale_to, self.cfg.grid_overlay)
+
+    def _start_coach(self, info, el, refused) -> None:
+        imgs = self._plan_images(el)
+        first = self.convo.turns == 0
+        if not first:
+            imgs = imgs[-2:]
+        text = []
+        if first:
+            text.append(self._brief(info))
+            lessons = self.run.text()
+            if lessons:
+                text.append(lessons)
+            journal = self.mem.journal_text(el)
+            if journal:
+                text.append(journal)
+        text.append(self._time(info, el))
+        if self.mem.scores:
+            text.append("Score readings so far: " + ", ".join(f"{t:.0f}s: {s}" for t, s in self.mem.scores[-6:]))
+        text.append("Recent inputs (oldest first):\n" + self._log_text(8))
+        w = self._warnings(refused, P.screen_key(self.prev_small))
+        if w:
+            text.append("WARNING: " + w)
+        if self.mem.query:
+            text.append(f"QUERY RESULT for `{self.mem.query[:200]}`:\n{self.mem.query_result}")
+            self.mem.query = ""
+        if self.turn_hold:
+            text.append("MODE turns: only your ACT lines play; nothing else touched the game since your last reply.")
+        text.append(self._ctl_brief(el))
+        bb = self.big_before
+        if bb is not None and (self.coach_t is None or bb[2] > self.coach_t):
+            try:
+                imgs = [(bb[0], self._view_jpeg(bb[1]))] + imgs
+                text.append(f"The screen changed completely at t={bb[2]:.0f}s (game over, new level or menu?). "
+                            f"The FIRST image is the screen just before that (t={bb[0]:.0f}s): check what ended the run "
+                            "or what was completed.")
+            except Exception:
+                pass
+            self.big_before = None
+        ages = ", ".join(f"{el - t:.0f} s ago" for t, _ in imgs[:-1])
+        diff = P.diff_image(imgs[-2][1], imgs[-1][1]) if len(imgs) >= 2 else None
+        if diff is not None:
+            text.append(f"Screenshots: {ages + ', ' if ages else ''}and NOW, then a CHANGES image (pixels that changed "
+                        "between the last two, in colour; unchanged = dark grey).")
+            imgs = imgs + [(el, diff)]
+        else:
+            text.append(f"Screenshots: {ages + ', ' if ages else ''}and NOW (last).")
+        if self.mem.progress_age(el) > self.cfg.reconsider_after_s and el - self.reconsider_t > self.cfg.reconsider_after_s:
+            text.append(RECONSIDER)
+            self.reconsider_t = el
+        rem = info.get("remaining_s")
+        if not self.reflected and rem is not None and float(rem) < 25:
+            text.append(REFLECT)
+            self.reflected = True
+        header = (self._brief(info) + "\n" + self.mem.journal_text(el)
+                  + "\n(Earlier turns of this game were dropped to save memory; your replies are listed above.)")
+        if self.convo.trim(self.cfg.convo_trim_tokens, self.cfg.convo_keep_pairs, header):
+            self.mem.event(el, "coach conversation trimmed")
+        user = user_message([im for _, im in imgs], "\n".join(text), self.cfg.jpeg_quality)
+        history = list(self.convo.messages)
+        self.coach_t = el
+        self.coach_fresh = True
+        self.coach_worker.submit(coach_call, self.coach_client, SYSTEM_COACH, history, user, tag=self.epoch, started=el)
+
+    def _poll_coach(self, el) -> None:
+        got = self.coach_worker.take()
+        if got is None:
+            return
+        res, err, tag, started = got
+        if err is not None:
+            self._model_error("coach", err)
+            return
+        self.errors_in_row = 0
+        if tag != self.epoch:
+            return
+        user, chat = res
+        self.convo.add(user, chat.text, chat.size)
+        self.coach_replies += 1
+        self.mem.trace("coach", t=el, started=started, text=chat.text, seconds=chat.seconds)
+        if el - started > self.cfg.coach_stale_s:
+            return
+        self._apply_advice(chat.text, el, allow_actions=self.coach_fresh)
+
+    def _apply_advice(self, text: str, el: float, allow_actions: bool) -> None:
+        f = parse_fields(text)
+        self.mem.add_note(el, f)
+        notes = [f"{k}: {f[k][:450]}" for k in ("SCREEN", "LEARNED", "PLAN") if f.get(k)]
+        if notes:
+            self.notes = "\n".join(notes)
+        if f.get("LESSON"):
+            self.run.add(f["LESSON"])
+        q = f.get("QUERY", "").strip()
+        if q and q.lower() not in ("none", "-", "n/a"):
+            self.mem.run_query(q)
+        if not allow_actions:
+            return
+        if self.cfg.controller_enabled:
+            self._ctl_advice(text, el)
+        mode = (f.get("MODE", "").lower().split() or [""])[0]
+        ops = parse_program("ACT: " + f["ACT"]) if f.get("ACT") else []
+        busy = self.ctl is not None and self.ctl.on
+        if mode.startswith("turn") and ops and uses_mouse(ops) and not busy:
+            self.turn_hold, self.turn_ops, self.turn_until = True, ops, None
+        else:
+            self.turn_hold, self.turn_ops, self.turn_until = False, None, None
+
+    # =========================================================================================
+    # coach-written controllers
+    # =========================================================================================
+    def _ctl_advice(self, text: str, el: float) -> None:
+        m = re.search(r"(?im)^[ \t*#]*CODE[ \t*]*:", text)
+        if not m:
+            return
+        rest = text[m.end():]
+        head = rest.strip().lower()
+        if "def control" not in rest:
+            if head.startswith("keep") and self.ctl is not None:
+                self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
+            elif head.startswith(("none", "no", "stop", "n/a", "-")) and self.ctl is not None:
+                self._ctl_stop("the coach said none", el)
+                self.ctl = None
+            return
+        src = extract_code(rest, "control")
+        if self.ctl is not None and self.ctl.src == src:
+            self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
+            return
+        fn, err = compile_controller(src)
+        if fn is not None:
+            err = dry_run(fn, src, list(self.ctl_samples), self.tracker)
+        if err:
+            self.ctl_note = f"your last controller was rejected: {err}"
+            self.mem.event(el, "controller rejected: " + err)
+            return
+        self.ctl = Controller(fn, src, el, self.cfg.ctl_slow_s)
+        self.ctl_note = ""
+        self.ctl_cur = self.ctl_prev = None
+        self.mem.event(el, "controller started")
+
+    def _ctl_stop(self, why: str, el: float) -> None:
+        c = self.ctl
+        if c is None:
+            return
+        if c.on:
+            self.mem.event(el, f"controller stopped after {c.n} calls: {why}")
+        c.on, c.stopped = False, why
+        self.ctl_cur = self.ctl_prev = None
+        if why.startswith("error"):
+            self.ctl_note = f"your last controller was dropped: {why}"
+            self.ctl = None
+
+    def _ctl_step(self, el, delta, refused, W, H, skey):
+        c = self.ctl
+        why = ("scene change" if delta > self.cfg.big_change else
+               "input refused: " + refused[:60] if refused else
+               "not renewed by the coach" if el - c.renewed > self.cfg.ctl_max_s else "")
+        if not why:
+            self.ctl_prev, self.ctl_cur = self.ctl_cur, self.ctl_view_now
+            c.still = c.still + 1 if P.still(self.ctl_cur, self.ctl_prev) else 0
+            self.frozen, self.win_active = c.still, 0.0
+            if c.still >= 8:
+                why = "frozen screen"
+        if not why and self.ctl_cur is not None:
+            line, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.tracker)
+            self.mode = "ctl"
+            if fail:
+                if c.errors < 3:
+                    return Action("skip")
+                why = "error: " + fail
+            elif line.upper().startswith("DONE"):
+                why = "it returned DONE"
+            elif not line:
+                if el - max(c.t0, c.last_t) > 5.0:
+                    why = "no command for five seconds"
+                else:
+                    return Action("skip")
+            else:
+                ops = parse_program(line)
+                single_hold = len(ops) == 1 and ops[0]["op"] in ("hold", "move") and not ops[0].get("ms")
+                if line == c.last and ((single_hold and el - c.last_t < 1.0)
+                                       or (self.run_entry and el + 0.2 < self.commit_until - 0.05)):
+                    return Action("skip")
+                c.last, c.last_t = line, el
+                return self._send(ops, W, H, el, skey, "ctl")
+        if why:
+            self._ctl_stop(why, el)
+        return None
+
+    def _ctl_brief(self, el) -> str:
+        parts = []
+        try:
+            if self.tracker.view is not None:
+                parts.append("COLOURS now (approximate rgb, share of the game area, largest blobs as x,y wxh on the "
+                             "0-999 grid; static = unchanged for 5 s):\n"
+                             + P.palette_text(self.tracker.view, self.tracker.prev, tracker=self.tracker))
+        except Exception as e:  # noqa: BLE001
+            print("[gga] palette error:", repr(e)[:160])
+        if self.ctl is not None:
+            parts.append("CONTROLLER: " + self.ctl.status(el) + "\n" + self.ctl.src)
+        else:
+            parts.append("CONTROLLER: none" + (f" ({self.ctl_note})" if self.ctl_note else ""))
+        return "\n".join(parts)

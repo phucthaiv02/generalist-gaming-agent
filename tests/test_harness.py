@@ -1,0 +1,185 @@
+import os
+import sys
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from gga_harness import HarnessAgent, HarnessConfig  # noqa: E402
+from gga_harness import perception as P  # noqa: E402
+from gga_harness.coach import parse_fields  # noqa: E402
+from gga_harness.commands import Compiler, fmt_program, parse_program  # noqa: E402
+from gga_harness.compat import ToolTable  # noqa: E402
+from gga_harness.controller import compile_controller  # noqa: E402
+from gga_harness.memory import GameMemory  # noqa: E402
+from gga_harness.sandbox import eval_expression, extract_code  # noqa: E402
+from mock_env import TOOLS, CoinGame, Runner  # noqa: E402
+from mock_llm import COACH_REPLY, Handler, start_server  # noqa: E402
+
+
+def test_parse_and_format_roundtrip():
+    ops = parse_program("hold ArrowRight 500; hold right+up 300; clicks 480 520 15; tap space 3; hold w+Mouse 610 340")
+    assert [o["op"] for o in ops] == ["hold", "hold", "clicks", "tap", "hold"]
+    assert ops[1]["keys"] == ["ArrowRight", "ArrowUp"]
+    assert ops[4]["buttons"] == ["left"] and ops[4]["xy"] == (610, 340)
+    assert parse_program(fmt_program(ops)) == ops
+
+
+def test_parse_picks_act_line():
+    assert parse_program("SCREEN: x\nACT: click 10 20")[0] == {"op": "click", "xy": (10, 20), "b": "left"}
+    assert parse_program("garbage words") == []
+
+
+def test_compiler_sequence_and_crop_mapping():
+    table = ToolTable(TOOLS)
+    comp = Compiler(800, 600, table, box=(80, 100, 720, 500), trail_hold_ms=1600)
+    a = comp.compile(parse_program("tap Enter; hold ArrowRight"))
+    assert a.tool == "sequence"
+    steps = a.params["steps"]
+    assert steps[-1]["duration_ms"] == 0 and steps[-2]["keys"] == ["ArrowRight"]
+    assert comp.committed_ms == 110            # the open hold is not committed
+    c = Compiler(800, 600, table, box=(80, 100, 720, 500)).compile(parse_program("click 0 999"))
+    assert c.tool == "click" and c.params == {"x": 80, "y": 499}
+
+
+def test_controller_sandbox_rejects_unsafe_code():
+    assert compile_controller("import math\ndef control(s):\n    return ''")[0] is not None  # allowed import dropped
+    assert compile_controller("import os\ndef control(s):\n    return ''")[0] is None
+    assert compile_controller("def control(s):\n    while True:\n        pass")[0] is None
+    assert compile_controller("def control(s):\n    return open('x').read()")[0] is None
+    assert compile_controller("def control(s):\n    return s.__class__")[0] is None
+    fn, err = compile_controller(extract_code(COACH_REPLY.split("CODE:", 1)[1], "control"))
+    assert fn is not None, err
+
+
+def test_query_sandbox():
+    mem = GameMemory()
+    for i in range(5):
+        e = mem.add_input(i, f"tap {'Enter' if i % 2 else 'Space'}", "actor", "abc")
+        e["change"] = 0.1 * i
+    assert eval_expression("count('tap Enter')", mem.env()) == "2"
+    assert eval_expression("effect('tap Space')", mem.env()) == "0.2"
+    assert "not allowed" in eval_expression("__import__('os')", mem.env())
+
+
+def test_fields_and_crop():
+    f = parse_fields(COACH_REPLY)
+    assert f["MODE"] == "live" and f["ACT"].startswith("hold") and "QUERY" in f
+    g = CoinGame()
+    im = Image.open(__import__("io").BytesIO(g.render())).convert("RGB")
+    box = P.content_box(im)
+    assert box is not None and 70 <= box[0] <= 90 and 490 <= box[3] <= 510
+
+
+def test_tracker_finds_player():
+    tr = P.Tracker()
+    x = 100
+    for i in range(30):
+        view = np.zeros((128, 256, 3), np.int16) + 20
+        d = 1 if (i // 4) % 2 == 0 else -1
+        x += 6 * d
+        view[60:70, x:x + 10] = (80, 160, 255)
+        view[10:14, 200:204] = (250, 250, 250)          # a static HUD dot
+        tr.update(view, i * 0.2, "hold ArrowRight" if d > 0 else "hold ArrowLeft")
+    me = tr.me()
+    assert me is not None and abs(me.y - 507) < 40
+
+
+def test_agent_end_to_end_with_mock_server():
+    srv, url = start_server()
+    Handler.calls.clear()
+    cfg = HarnessConfig.preset_kaggle(base_url=url, model="mock")
+    cfg.coach_every_s = 4.0
+    agent = HarnessAgent(cfg)
+    try:
+        score = Runner(agent, CoinGame(seed=1), seconds=20.0).run()
+    finally:
+        srv.shutdown()
+    coach_calls = [c for c in Handler.calls if "You are the coach" in c["messages"][0]["content"]]
+    assert coach_calls, "the coach was never asked"
+    assert agent.mem.log, "no inputs were logged"
+    srcs = {e["src"] for e in agent.mem.log}
+    assert "probe" in srcs and "ctl" in srcs, srcs
+    assert agent.mem.query_result, "the coach's QUERY was not answered"
+    assert score >= 1, f"the controller should collect at least one coin, got {score}"
+
+
+def test_actor_path_and_probe_plan():
+    srv, url = start_server()
+    Handler.calls.clear()
+    cfg = HarnessConfig.preset_kaggle(base_url=url, model="mock")
+    cfg.controller_enabled = False
+    agent = HarnessAgent(cfg)
+    try:
+        Runner(agent, CoinGame(seed=2), seconds=12.0).run()
+    finally:
+        srv.shutdown()
+    srcs = [e["src"] for e in agent.mem.log]
+    probes = [e["cmd"] for e in agent.mem.log if e["src"] == "probe"]
+    assert any("ArrowLeft" in p for p in probes) and any("Enter" in p for p in probes), probes
+    assert "actor" in srcs, srcs
+    actor_calls = [c for c in Handler.calls if "You are the coach" not in c["messages"][0]["content"]]
+    assert actor_calls and actor_calls[0]["max_tokens"] == 56 and actor_calls[0]["stop"] == ["\n"]
+
+
+def test_openai_body_drops_unsupported_params():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from gga_harness.config import LLMEndpoint
+    from gga_harness.llm import ChatClient
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(body)
+            if "reasoning_effort" in body:
+                data = b'{"error": {"message": "Unsupported parameter: reasoning_effort"}}'
+                self.send_response(400)
+            else:
+                data = json.dumps({"choices": [{"message": {"content": "tap Enter"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        c = ChatClient(LLMEndpoint(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1", api_key="k",
+                                   model="m", provider="openai", reasoning_effort="minimal"))
+        r = c.chat([{"role": "user", "content": "hi"}])
+    finally:
+        srv.shutdown()
+    assert r.text == "tap Enter"
+    assert "max_completion_tokens" in seen[0] and "reasoning_effort" not in seen[-1]
+
+
+def test_unstick_escapes_a_screen_that_ignores_the_model():
+    class ClickToStart(CoinGame):
+        def tick(self, keys, clicks):
+            if not self.started:
+                if clicks:
+                    self.started = True
+                return
+            super().tick(keys, clicks)
+
+    srv, url = start_server()
+    Handler.calls.clear()
+    cfg = HarnessConfig.preset_kaggle(base_url=url, model="mock")
+    cfg.controller_enabled = False
+    cfg.probe_enabled = False
+    agent = HarnessAgent(cfg)
+    game = ClickToStart(seed=4)
+    try:
+        Runner(agent, game, seconds=15.0).run()
+    finally:
+        srv.shutdown()
+    assert any(e["src"] == "unstick" for e in agent.mem.log)
+    assert game.started

@@ -1,0 +1,5 @@
+# runtime (the harness itself uses only the standard library plus these)
+numpy>=1.24
+pillow>=10.0
+# development
+pytest>=8

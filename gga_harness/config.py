@@ -1,0 +1,146 @@
+"""Harness configuration. Every field can be set from an environment variable ``GGA_<FIELD>`` (upper case).
+
+Two presets:
+* ``openai``  - OpenAI API (or any hosted OpenAI-compatible endpoint); replies take seconds, so programs
+                are longer, the actor is asked less often and the controller does more of the fast play.
+* ``kaggle``  - local SGLang/vLLM server on the competition GPU (Qwen3.8-Flash-Next); replies take ~0.3 s.
+"""
+from __future__ import annotations
+
+import dataclasses
+import os
+from typing import Any
+
+
+@dataclasses.dataclass
+class LLMEndpoint:
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    model: str = "gpt-5.4-mini"
+    provider: str = "openai"            # "openai" (hosted API) or "local" (SGLang / vLLM chat template)
+    max_tokens: int = 64
+    temperature: float | None = None    # None: let the server choose (needed for OpenAI reasoning models)
+    reasoning_effort: str | None = None # OpenAI reasoning models: "minimal" / "low" / "medium" / "high"
+    thinking: bool = False              # local Qwen: enable the <think> block
+    thinking_budget: int = 0            # local Qwen: extra tokens allowed for reasoning
+    timeout_s: float = 20.0
+
+
+@dataclasses.dataclass
+class HarnessConfig:
+    preset: str = "openai"
+    actor: LLMEndpoint = dataclasses.field(default_factory=LLMEndpoint)
+    coach: LLMEndpoint = dataclasses.field(default_factory=lambda: LLMEndpoint(max_tokens=1200, timeout_s=90.0))
+
+    # --- timing (game seconds) ---------------------------------------------------------------
+    coach_every_s: float = 15.0         # periodic coach request
+    coach_min_gap_s: float = 5.0        # minimum gap for event-triggered requests
+    coach_every_ctl_s: float = 6.0      # while a controller plays
+    coach_stale_s: float = 75.0         # drop coach replies whose request started longer ago than this
+    commit_max_s: float = 1.5           # the timed part of a program runs to its end, up to this
+    trail_hold_ms: int = 1600           # an open-ended final hold lasts this long (covers the next reply)
+    max_program_ms: int = 5000
+    actor_enabled: bool = True
+
+    # --- perception ---------------------------------------------------------------------------
+    img_side: int = 1024                # long side of screenshots sent to the model
+    upscale_to: int = 448               # enlarge tiny game areas up to this long side
+    crop: bool = True                   # send only the game area when the page around it is flat
+    grid_overlay: bool = True           # faint 0-999 axis grid on screenshots
+    jpeg_quality: int = 85
+    frozen_eps: float = 0.004           # mean |diff| (0..1) below which the screen counts as unchanged
+    big_change: float = 0.22            # scene change threshold
+
+    # --- memory / context ---------------------------------------------------------------------
+    journal_n: int = 8
+    convo_trim_tokens: int = 44000      # coach conversation is cut back past this many tokens
+    convo_keep_pairs: int = 3
+    lessons_max: int = 8                # cross-game lessons kept for the whole run
+    reconsider_after_s: float = 60.0    # no progress this long -> "reconsider" prompt to the coach
+
+    # --- controller ---------------------------------------------------------------------------
+    controller_enabled: bool = True
+    ctl_max_s: float = 75.0
+    ctl_slow_s: float = 0.12
+
+    # --- start-of-game probe -------------------------------------------------------------------
+    probe_enabled: bool = True
+    probe_max_s: float = 6.0
+
+    log_dir: str = ""                   # write a JSONL trace per game here ('' = off)
+    verbose: bool = False
+
+    # ------------------------------------------------------------------------------------------
+    @classmethod
+    def preset_openai(cls) -> "HarnessConfig":
+        c = cls(preset="openai")
+        c.actor = LLMEndpoint(provider="openai", model="gpt-5.4-mini", max_tokens=400,
+                              reasoning_effort="minimal", timeout_s=20.0)
+        c.coach = LLMEndpoint(provider="openai", model="gpt-5.4", max_tokens=6000,
+                              reasoning_effort="low", timeout_s=90.0)
+        c.coach_every_s = 20.0
+        c.trail_hold_ms = 3000          # replies take seconds: open holds must cover them
+        c.commit_max_s = 2.5
+        return c
+
+    @classmethod
+    def preset_kaggle(cls, base_url: str = "http://127.0.0.1:8001/v1", model: str = "flashnext") -> "HarnessConfig":
+        c = cls(preset="kaggle")
+        c.actor = LLMEndpoint(base_url=base_url, api_key="none", model=model, provider="local",
+                              max_tokens=56, temperature=0.0, thinking=False, timeout_s=15.0)
+        c.coach = LLMEndpoint(base_url=base_url, api_key="none", model=model, provider="local",
+                              max_tokens=1000, temperature=0.6, thinking=True, thinking_budget=2000,
+                              timeout_s=150.0)
+        c.coach_every_s = 15.0
+        c.trail_hold_ms = 1600
+        return c
+
+    @classmethod
+    def from_env(cls, preset: str | None = None) -> "HarnessConfig":
+        preset = (preset or os.environ.get("GGA_PRESET") or "openai").lower()
+        if preset == "kaggle":
+            c = cls.preset_kaggle(os.environ.get("GGA_BASE_URL", "http://127.0.0.1:8001/v1"),
+                                  os.environ.get("GGA_MODEL", "flashnext"))
+        else:
+            c = cls.preset_openai()
+            key = os.environ.get("OPENAI_API_KEY", "")
+            base = os.environ.get("OPENAI_BASE_URL") or os.environ.get("GGA_BASE_URL") or c.actor.base_url
+            for ep in (c.actor, c.coach):
+                ep.api_key, ep.base_url = key, base
+        _apply_env(c, "GGA_")
+        _apply_env(c.actor, "GGA_ACTOR_")
+        _apply_env(c.coach, "GGA_COACH_")
+        return c
+
+
+def _coerce(value: str, current: Any) -> Any:
+    if isinstance(current, bool):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(current, int) and not isinstance(current, bool):
+        return int(float(value))
+    if isinstance(current, float):
+        return float(value)
+    if value.strip().lower() in ("none", "null", ""):
+        return None
+    try:
+        return float(value) if "." in value else value
+    except ValueError:
+        return value
+
+
+def _apply_env(obj: Any, prefix: str) -> None:
+    for f in dataclasses.fields(obj):
+        if dataclasses.is_dataclass(getattr(obj, f.name)):
+            continue
+        raw = os.environ.get(prefix + f.name.upper())
+        if raw is None:
+            continue
+        cur = getattr(obj, f.name)
+        if f.name in ("temperature",):
+            setattr(obj, f.name, None if raw.lower() in ("none", "") else float(raw))
+        elif f.name in ("reasoning_effort",):
+            setattr(obj, f.name, None if raw.lower() in ("none", "") else raw)
+        elif isinstance(cur, str) or cur is None:
+            setattr(obj, f.name, raw)
+        else:
+            setattr(obj, f.name, _coerce(raw, cur))
