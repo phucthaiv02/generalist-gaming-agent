@@ -148,22 +148,33 @@ def indexed_shards(root):
     return index, names
 
 
-def precache(*paths, threads: int = 8) -> None:
-    """Read files once so the page cache is warm when the server loads them (Kaggle inputs are network disks)."""
+def precache(*paths, threads: int = 16, chunk_mb: int = 32) -> None:
+    """Read files once so the page cache is warm when the server loads them (Kaggle inputs are network disks).
+
+    Parallel over 32 MB chunks rather than over files: one stream per file is what makes a 38-shard checkpoint
+    load at 20-40 s per shard; many concurrent range reads saturate the mount instead."""
     t0 = time.time()
     files = []
     for p in paths:
         p = Path(p)
-        files += [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file()]
-    chunk = 32 << 20
+        files += [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
+    chunk = chunk_mb << 20
+    jobs = [(f, off) for f in files for off in range(0, max(1, f.stat().st_size), chunk)]
+    total = sum(f.stat().st_size for f in files)
+    local = threading.local()
 
-    def read(f):
-        with contextlib.suppress(Exception), open(f, "rb") as fh:
-            while fh.read(chunk):
-                pass
+    def read(job):
+        f, off = job
+        buf = getattr(local, "buf", None)
+        if buf is None:
+            buf = local.buf = bytearray(chunk)
+        with contextlib.suppress(Exception), open(f, "rb", buffering=0) as fh:
+            fh.seek(off)
+            fh.readinto(buf)
     with ThreadPoolExecutor(max_workers=threads) as pool:
-        list(pool.map(read, files))
-    log(f"precached {len(files)} files in {time.time() - t0:.0f}s")
+        list(pool.map(read, jobs))
+    dt = time.time() - t0
+    log(f"precached {len(files)} files ({total / 1e9:.1f} GB) in {dt:.0f}s ({total / 1e6 / max(dt, 1e-3):.0f} MB/s)")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -420,10 +431,10 @@ class FlashNextServer:
         if healthy():
             log("server already running")
             return self
-        precache(str(inp["wheelhouse"]))
-        self.args, self.env = prepare(inp["model"], inp["draft"], inp["wheelhouse"])
+        # warm the page cache with the weights while the server is being installed / extracted
         threading.Thread(target=precache, args=(str(inp["model"]),) + ((str(inp["draft"]),) if inp["draft"] else ()),
                          daemon=True).start()
+        self.args, self.env = prepare(inp["model"], inp["draft"], inp["wheelhouse"])
         self._launch()
         threading.Thread(target=self._watchdog, daemon=True).start()
         return self
@@ -448,9 +459,14 @@ class FlashNextServer:
                 self._launch()
 
     def wait(self, deadline_epoch: float, poll: float = 5.0) -> bool:
+        last = 0.0
         while time.time() < deadline_epoch:
             if healthy():
+                log("server healthy; warming up")
                 return warmup()
+            if time.time() - last > 60:
+                last = time.time()
+                log("still loading: " + _last_progress())
             if self.proc is not None and self.proc.poll() is not None and self.relaunches >= 2:
                 tail()
                 return False
@@ -489,6 +505,19 @@ def warmup() -> bool:
             log("warm-up failed:", repr(e)[:200])
             ok = False
     return ok
+
+
+def _last_progress() -> str:
+    """The latest progress fragment of serve.log (e.g. 'Loading safetensors checkpoint shards: 63% ...')."""
+    try:
+        with open(LOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4000))
+            text = f.read().decode(errors="replace")
+        frag = re.split(r"[\r\n]", text.strip())[-1]
+        return frag[-160:]
+    except Exception:
+        return "(no log yet)"
 
 
 def tail(n: int = 6000) -> None:

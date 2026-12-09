@@ -61,6 +61,7 @@ LOCAL_EVAL = 'gateway'           # commit run only (never in the rerun):
                                  #  'smoke':   each sample game for SMOKE_MINUTES in a separate gga.game process
                                  #  'none':    just start the server
 SMOKE_MINUTES = 3
+LOCAL_WAIT_S = 45 * 60           # commit run: how long to wait for the model before the local evaluation
 WORK = Path('/kaggle/working'); WORK.mkdir(parents=True, exist_ok=True)
 
 root = Path('/kaggle/input')
@@ -111,7 +112,10 @@ WAIT = """
 #    (Local GGA runs report no score; the real score only comes from Submit. The agent has no code for
 #    these games: they are a test of the general harness, exactly like the hidden ones.)
 import json
-ok = SERVER.wait(NOTEBOOK_START + SERVE_DEADLINE_S) if not SERVER_ERROR else False
+# The 15-minute limit only binds the rerun (the server must listen by then; the agent plays generic probes until
+# the model answers). A commit run that evaluates locally can wait for the model instead.
+wait_s = SERVE_DEADLINE_S if (RERUN or LOCAL_EVAL == 'none') else LOCAL_WAIT_S
+ok = SERVER.wait(NOTEBOOK_START + wait_s) if not SERVER_ERROR else False
 print(f'model ready={ok} at {time.time() - NOTEBOOK_START:.0f}s; errors={SERVER_ERROR}')
 
 def sample_games():
