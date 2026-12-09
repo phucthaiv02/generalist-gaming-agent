@@ -67,8 +67,12 @@ class HarnessConfig:
     probe_enabled: bool = True
     probe_max_s: float = 6.0
 
-    log_dir: str = ""                   # write a JSONL trace per game here ('' = off)
-    verbose: bool = False
+    # --- logs (see gga_harness/tracelog.py) ----------------------------------------------------
+    log_dir: str = ""                   # run folder: run.json, game_XX/trace.jsonl, images/, summary.json ('' = off)
+    log_images: str = "coach"           # screenshots saved as sent to the model: "coach", "all" (also actor), "none"
+    log_frame_every_s: float = 2.0      # also save a small raw frame this often (0 = never)
+    log_steps: bool = True              # one record per decision point (200 ms)
+    verbose: bool = False               # human-readable console log (logger "gga")
 
     # ------------------------------------------------------------------------------------------
     @classmethod

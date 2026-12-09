@@ -7,8 +7,6 @@ and cross-game lessons (Tufa's end-of-level reflection, made game-agnostic)."""
 from __future__ import annotations
 
 import collections
-import json
-import os
 import statistics
 import time
 from typing import Any
@@ -26,8 +24,10 @@ Example: QUERY: sorted({e['cmd'][:20]: e['change'] for e in log if e['change'] i
 
 
 class GameMemory:
-    def __init__(self, game_index: int = 0, log_dir: str = ""):
+    def __init__(self, game_index: int = 0, glog=None):
+        from .tracelog import GameLog
         self.game_index = game_index
+        self.glog = glog if glog is not None else GameLog(None)
         self.log: list[dict] = []
         self.notes: list[dict] = []
         self.scores: list[tuple[float, str]] = []
@@ -35,21 +35,10 @@ class GameMemory:
         self.query: str = ""
         self.query_result: str = ""
         self.started = time.time()
-        self._fh = None
-        if log_dir:
-            try:
-                os.makedirs(log_dir, exist_ok=True)
-                self._fh = open(os.path.join(log_dir, f"game_{game_index:02d}.jsonl"), "a", buffering=1)
-            except OSError:
-                self._fh = None
 
     # -- writing -------------------------------------------------------------------------------
-    def trace(self, kind: str, **kw: Any) -> None:
-        if self._fh is not None:
-            try:
-                self._fh.write(json.dumps({"kind": kind, **kw}, default=str) + "\n")
-            except Exception:
-                pass
+    def trace(self, kind: str, t: float | None = None, **kw: Any) -> None:
+        self.glog.write(kind, t, **kw)
 
     def add_input(self, t: float, cmd: str, src: str, screen: str | None) -> dict:
         e = {"t": round(t, 2), "cmd": cmd, "src": src, "change": None, "active": 0.0, "screen": screen,
@@ -65,17 +54,9 @@ class GameMemory:
         if sc and sc != "?":
             self.scores.append((round(t, 1), sc[:24]))
 
-    def event(self, t: float, text: str) -> None:
+    def event(self, t: float, text: str, **kw: Any) -> None:
         self.events.append((round(t, 1), text[:160]))
-        self.trace("event", t=t, text=text)
-
-    def close(self) -> None:
-        if self._fh is not None:
-            try:
-                self._fh.close()
-            except Exception:
-                pass
-            self._fh = None
+        self.trace("event", t, text=text, **kw)
 
     # -- reading -------------------------------------------------------------------------------
     def recent(self, n: int) -> list[dict]:
@@ -132,10 +113,11 @@ class GameMemory:
                 "events": list(self.events), "effect": effect, "tried": tried, "since": since, "count": count,
                 "Counter": collections.Counter}
 
-    def run_query(self, expr: str) -> str:
+    def run_query(self, expr: str, t: float | None = None) -> str:
         self.query = expr
+        t0 = time.perf_counter()
         self.query_result = eval_expression(expr, self.env())
-        self.trace("query", expr=expr, result=self.query_result)
+        self.trace("query", t, expr=expr, result=self.query_result, ms=round(1000 * (time.perf_counter() - t0), 1))
         return self.query_result
 
 

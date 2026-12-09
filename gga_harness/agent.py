@@ -8,9 +8,11 @@ played by the same general loop.
 from __future__ import annotations
 
 import io
+import logging
 import re
+import statistics
 import time
-from collections import deque
+from collections import Counter, deque
 
 import numpy as np
 from PIL import Image
@@ -25,6 +27,9 @@ from .llm import ChatClient, Worker, user_message
 from .memory import GameMemory, RunMemory
 from .prompts import RECONSIDER, REFLECT, SYSTEM_ACT, SYSTEM_COACH
 from .sandbox import extract_code
+from .tracelog import RunLog
+
+log = logging.getLogger("gga")
 
 # generic probes for a screen that ignores the model's inputs (menus, focus, game over) - not game specific
 UNSTICK = ["click 500 500", "tap Enter", "tap Space", "click 500 620", "click 500 760", "tap ArrowDown; tap Enter",
@@ -40,6 +45,13 @@ TURN_SETTLE_MAX_S = 3.0
 class HarnessAgent:
     def __init__(self, config: HarnessConfig | None = None):
         self.cfg = config or HarnessConfig.from_env()
+        if self.cfg.verbose and not log.handlers:
+            h = logging.StreamHandler()
+            h.setFormatter(logging.Formatter("[gga %(asctime)s] %(message)s", "%H:%M:%S"))
+            log.addHandler(h)
+            log.setLevel(logging.INFO)
+            log.propagate = False
+        self.runlog = RunLog(self.cfg.log_dir, self.cfg)
         self.actor_client = ChatClient(self.cfg.actor)
         self.coach_client = ChatClient(self.cfg.coach)
         self.actor_worker = Worker()
@@ -60,15 +72,16 @@ class HarnessAgent:
     # =========================================================================================
     def _new_game(self, first: bool = False) -> None:
         if not first:
-            self.mem.event(self.last_el if self.last_el != float("inf") else 0.0, "game ended")
-            self.mem.close()
+            self._end_game()
             self.game_index += 1
             self.run.games += 1
-            if self.cfg.verbose:
-                print(f"[gga] game {self.game_index} starts | actor {self.actor_client.stats.summary()} "
-                      f"| coach {self.coach_client.stats.summary()} | lessons {len(self.run.lessons)}")
         self.epoch += 1
-        self.mem = GameMemory(self.game_index, self.cfg.log_dir)
+        self.glog = self.runlog.game(self.game_index, self.cfg)
+        self.mem = GameMemory(self.game_index, self.glog)
+        self.gstats = {"modes": Counter(), "inputs": Counter(), "tools": Counter(), "lat": {"actor": [], "coach": []},
+                       "llm_errors": Counter(), "stale": Counter(), "ctl_calls": 0, "ctl_errors": 0,
+                       "step_ms": [], "started_wall": time.time()}
+        self._logged_start = False
         self.crop = P.Cropper(self.cfg.crop)
         self.tracker = P.Tracker()
         self.convo = Conversation()
@@ -110,19 +123,97 @@ class HarnessAgent:
     # public interface
     # =========================================================================================
     def step(self, obs, tools):
+        t0 = time.perf_counter()
+        self._si = {}
         try:
-            return self._step(obs, tools)
+            action = self._step(obs, tools)
         except Exception as e:  # never crash the game loop
-            print("[gga] agent error:", repr(e)[:300])
-            return Action("skip")
+            import traceback
+            log.error("agent error: %r", e)
+            self.mem.event(self.last_el if self.last_el != float("inf") else 0.0, "agent error",
+                           error=repr(e)[:300], traceback=traceback.format_exc()[-2000:])
+            action = Action("skip")
+        ms = round(1000 * (time.perf_counter() - t0), 2)
+        self.gstats["step_ms"].append(ms)
+        self.gstats["modes"][self.mode] += 1
+        self.glog.write("step", self.last_el, mode=self.mode, tool=action.tool, compute_ms=ms, lat_est=round(self.lat_est, 3),
+                        commit_until=round(self.commit_until, 2), frozen=self.frozen, ctl_on=bool(self.ctl and self.ctl.on),
+                        turn_hold=self.turn_hold, actor_busy=self.actor_worker.busy(), coach_busy=self.coach_worker.busy(),
+                        **self._si)
+        return action
 
     def close(self) -> None:
-        self.mem.close()
+        self._end_game()
+
+    # =========================================================================================
+    # logs
+    # =========================================================================================
+    def _game_summary(self) -> dict:
+        g = self.gstats
+
+        def pct(xs, q):
+            xs = sorted(xs)
+            return round(xs[min(len(xs) - 1, int(q * len(xs)))], 3) if xs else None
+        lat = {r: {"n": len(v), "p50": pct(v, 0.5), "p90": pct(v, 0.9), "max": pct(v, 1.0)} for r, v in g["lat"].items()}
+        return {
+            "game_index": self.game_index, "brief": self.desc, "game_seconds": None if self.last_el == float("inf") else round(self.last_el, 1),
+            "wall_seconds": round(time.time() - g["started_wall"], 1),
+            "inputs_by_source": dict(g["inputs"]), "tools": dict(g["tools"]), "modes": dict(g["modes"]),
+            "llm_latency_s": lat, "llm_errors": dict(g["llm_errors"]), "stale_or_dropped_replies": dict(g["stale"]),
+            "coach_replies": self.coach_replies, "coach_conversation_trims": self.convo.trims,
+            "controller_calls": g["ctl_calls"], "controller_errors": g["ctl_errors"],
+            "step_compute_ms_p50": pct(g["step_ms"], 0.5), "step_compute_ms_p90": pct(g["step_ms"], 0.9),
+            "score_readings": self.mem.scores[-20:], "last_notes": self.notes, "events": self.mem.events[-40:],
+            "crop_box": self.crop.box, "lessons_after_game": list(self.run.lessons),
+            "actor_tokens": self.actor_client.stats.summary(), "coach_tokens": self.coach_client.stats.summary(),
+        }
+
+    def _end_game(self) -> None:
+        if getattr(self, "glog", None) is None or not self._logged_start:
+            if getattr(self, "glog", None) is not None:
+                self.glog.close()
+            return
+        t = None if self.last_el == float("inf") else self.last_el
+        if self.run_entry is not None:
+            self._log_result(self.run_entry, t)
+        summary = self._game_summary()
+        self.glog.write("game_end", t, **summary)
+        self.glog.close(summary)
+        self.runlog.add_summary(summary)
+        log.info("game %d ended: %ss | inputs %s | coach %d replies | scores %s", self.game_index,
+                 summary["game_seconds"], summary["inputs_by_source"], self.coach_replies, summary["score_readings"][-3:])
+
+    def _log_result(self, e: dict, t) -> None:
+        self.glog.write("input_result", t, id=e.get("id"), src=e["src"], cmd=e["cmd"], started=e["t"],
+                        change=e["change"], active=e["active"], refused=e["refused"], scene=e["scene"],
+                        ran_s=None if t is None else round(t - e["t"], 2))
+
+    def _log_llm(self, role: str, got, el: float, req: dict | None, used: str = "") -> None:
+        res, err, tag, started = got
+        chat = res[1] if role == "coach" and res is not None else res
+        if err is not None:
+            used = "error"
+        elif tag != self.epoch:
+            used = "dropped: previous game"
+            self.gstats["stale"][role] += 1
+        if chat is not None:
+            self.gstats["lat"][role].append(chat.seconds)
+        req = req or {}
+        self.glog.write("llm", el, role=role, model=(self.cfg.actor if role == "actor" else self.cfg.coach).model,
+                        requested_t=started, game_delay_s=round(el - started, 2),
+                        latency_s=None if chat is None else round(chat.seconds, 3),
+                        finish=None if chat is None else chat.finish, usage=None if chat is None else chat.usage,
+                        used=used or "yes", error=None if err is None else repr(err)[:500],
+                        prompt=req.get("prompt"), images=req.get("images"), n_images=req.get("n_images"),
+                        history_messages=req.get("history"), reply=None if chat is None else chat.text,
+                        reasoning=None if chat is None else chat.reasoning)
 
     def _model_error(self, who: str, err: Exception) -> None:
         """After repeated failures, go back to polling the server's health (it may be restarting)."""
         self.errors_in_row += 1
-        print(f"[gga] {who} error ({self.errors_in_row} in a row):", repr(err)[:200])
+        self.gstats["llm_errors"][who] += 1
+        log.warning("%s error (%d in a row): %r", who, self.errors_in_row, err)
+        self.mem.event(self.last_el, f"{who} model error", error=repr(err)[:300], in_a_row=self.errors_in_row)
         if self.errors_in_row >= 3 and not (self.actor_client.health() and self.coach_client.health()):
             self.model_ready = False
             self.errors_in_row = 0
@@ -147,6 +238,15 @@ class HarnessAgent:
         frame = Image.open(io.BytesIO(jpeg)).convert("RGB")
         W = int(info.get("width") or frame.size[0])
         H = int(info.get("height") or frame.size[1])
+        if not self._logged_start:
+            self._logged_start = True
+            self.glog.write("game_start", el, game_index=self.game_index, info=info, frame_size=frame.size,
+                            viewport=(W, H), tools=sorted(self.table.schemas), preset=self.cfg.preset,
+                            actor_model=self.cfg.actor.model, coach_model=self.cfg.coach.model,
+                            lessons=list(self.run.lessons))
+            self.glog.image(frame, "start", quality=85)
+            log.info("game %d starts: %s | controls: %s", self.game_index, desc[:120], str(info.get("controls", ""))[:120])
+        self.glog.maybe_frame(el, frame)
 
         # --- change in the interval that just ended, credited to the program that ran in it -------
         small = P.small_gray(frame)
@@ -165,6 +265,8 @@ class HarnessAgent:
             e["active"] = round(max(e["active"], active), 4)
         held = self.run_entry["cmd"] if self.run_entry is not None and el - self.run_entry["t"] < 2.0 else None
         if self.next_entry is not None:   # a reply takes effect at the next observation's decision point
+            if self.run_entry is not None:
+                self._log_result(self.run_entry, el)
             self.run_entry, self.next_entry = self.next_entry, None
             self.lat_est = min(5.0, max(0.2, 0.7 * self.lat_est + 0.3 * (el - self.run_entry["t"])))
             self.commit_until = el + self.run_entry.pop("_commit", 0.0)
@@ -186,6 +288,8 @@ class HarnessAgent:
 
         self.crop.update(frame, W, H)
         scene = self.prev_small_before is not None and delta > self.cfg.big_change
+        self._si.update(delta=round(delta, 4), motion=round(motion, 4), active=round(active, 4), scene=scene,
+                        refused=refused or None, screen=skey, crop=self.crop.box)
         if scene:
             self.coach_fresh = False
             if self.run_entry is not None:
@@ -205,7 +309,7 @@ class HarnessAgent:
                     self.run_entry["active"] = round(max(self.run_entry["active"], px_active), 4)
                 self.turn_still = 0
         except Exception as e:  # noqa: BLE001
-            print("[gga] tracker error:", repr(e)[:160])
+            log.warning("tracker error: %r", e)
             self.ctl_view_now = None
 
         # --- model availability (local server may still be loading) --------------------------
@@ -262,12 +366,14 @@ class HarnessAgent:
             # frozen = actor replies in a row during which the screen did not change at all
             self.frozen = self.frozen + 1 if self.win_active < self.cfg.frozen_eps else 0
             self.win_active = 0.0
+            self._log_llm("actor", got, el, self.actor_req)
             if err is not None:
                 self._model_error("actor", err)
             elif self.frozen >= 6 and self.frozen % 2 == 0 and (MENU_RE.search(self._screen_line()) or self.frozen % 8 == 0):
                 self.mode = "unstick"     # generic probes for screens that ignore the model's inputs
                 text = UNSTICK[self.unstick_i % len(UNSTICK)]
                 self.unstick_i += 1
+                self.mem.event(el, "unstick: screen frozen for several replies", frozen=self.frozen, probe=text)
                 return self._send(parse_program(text), W, H, el, skey, "unstick")
             elif tag == self.epoch:
                 self.errors_in_row = 0
@@ -299,7 +405,14 @@ class HarnessAgent:
         if self.run_entry is not None and self.run_entry.get("_ops") and (self.run_entry["active"] >= self.cfg.frozen_eps):
             self.last_good = self.run_entry["_ops"]
         self.next_entry = e
-        self.mem.trace("input", t=el, src=src, cmd=cmd, tool=action.tool, mode=self.mode)
+        e["id"] = len(self.mem.log) - 1
+        p = action.params or {}
+        size = ({"steps": len(p.get("steps") or []), "total_ms": sum(int(x.get("duration_ms") or 0) for x in p.get("steps") or [])}
+                if action.tool == "sequence" else p)
+        self.gstats["inputs"][src] += 1
+        self.gstats["tools"][action.tool] += 1
+        self.glog.write("input", el, id=e["id"], src=src, mode=self.mode, cmd=cmd, tool=action.tool, params=size,
+                        committed_s=round(self.last_prog_s, 3), screen=skey)
         return action
 
     # =========================================================================================
@@ -343,8 +456,10 @@ class HarnessAgent:
     # =========================================================================================
     def _start_actor(self, frame, info, el, refused, skey) -> None:
         img = P.model_view(frame, self.crop.fbox, self.cfg.img_side, self.cfg.upscale_to, self.cfg.grid_overlay)
-        msgs = [{"role": "system", "content": SYSTEM_ACT},
-                user_message([img], self._act_prompt(info, el, refused, skey), self.cfg.jpeg_quality)]
+        prompt = self._act_prompt(info, el, refused, skey)
+        msgs = [{"role": "system", "content": SYSTEM_ACT}, user_message([img], prompt, self.cfg.jpeg_quality)]
+        files = [self.glog.image(img, f"actor_t{el:07.1f}")] if self.glog.want_images("actor") else []
+        self.actor_req = {"prompt": prompt, "images": files, "n_images": 1}
         self.actor_worker.submit(self.actor_client.chat, msgs, stop=["\n"], tag=self.epoch, started=el)
 
     def _brief(self, info) -> str:
@@ -486,9 +601,13 @@ class HarnessAgent:
         header = (self._brief(info) + "\n" + self.mem.journal_text(el)
                   + "\n(Earlier turns of this game were dropped to save memory; your replies are listed above.)")
         if self.convo.trim(self.cfg.convo_trim_tokens, self.cfg.convo_keep_pairs, header):
-            self.mem.event(el, "coach conversation trimmed")
-        user = user_message([im for _, im in imgs], "\n".join(text), self.cfg.jpeg_quality)
+            self.mem.event(el, "coach conversation trimmed", trims=self.convo.trims)
+        prompt = "\n".join(text)
+        user = user_message([im for _, im in imgs], prompt, self.cfg.jpeg_quality)
         history = list(self.convo.messages)
+        files = ([self.glog.image(im, f"coach_t{el:07.1f}_{i}") for i, (_, im) in enumerate(imgs)]
+                 if self.glog.want_images("coach") else [])
+        self.coach_req = {"prompt": prompt, "images": files, "n_images": len(imgs), "history": len(history)}
         self.coach_t = el
         self.coach_fresh = True
         self.coach_worker.submit(coach_call, self.coach_client, SYSTEM_COACH, history, user, tag=self.epoch, started=el)
@@ -498,6 +617,11 @@ class HarnessAgent:
         if got is None:
             return
         res, err, tag, started = got
+        stale = err is None and tag == self.epoch and el - started > self.cfg.coach_stale_s
+        if stale:
+            self.gstats["stale"]["coach"] += 1
+        self._log_llm("coach", got, el, getattr(self, "coach_req", None),
+                      used="stale: notes only" if stale else ("yes" if self.coach_fresh else "notes only: scene changed"))
         if err is not None:
             self._model_error("coach", err)
             return
@@ -507,13 +631,14 @@ class HarnessAgent:
         user, chat = res
         self.convo.add(user, chat.text, chat.size)
         self.coach_replies += 1
-        self.mem.trace("coach", t=el, started=started, text=chat.text, seconds=chat.seconds)
-        if el - started > self.cfg.coach_stale_s:
-            return
-        self._apply_advice(chat.text, el, allow_actions=self.coach_fresh)
+        f = parse_fields(chat.text)
+        log.info("coach t=%.0fs (%.1fs): SCREEN %s | SCORE %s | MODE %s | PLAN %s", el, chat.seconds,
+                 f.get("SCREEN", "")[:70], f.get("SCORE", "?")[:20], f.get("MODE", "")[:8], f.get("PLAN", "")[:90])
+        self._apply_advice(chat.text, el, allow_actions=self.coach_fresh and not stale)
 
     def _apply_advice(self, text: str, el: float, allow_actions: bool) -> None:
         f = parse_fields(text)
+        before = (self.turn_hold, self.ctl.src if self.ctl else None, bool(self.ctl and self.ctl.on))
         self.mem.add_note(el, f)
         notes = [f"{k}: {f[k][:450]}" for k in ("SCREEN", "LEARNED", "PLAN") if f.get(k)]
         if notes:
@@ -522,8 +647,9 @@ class HarnessAgent:
             self.run.add(f["LESSON"])
         q = f.get("QUERY", "").strip()
         if q and q.lower() not in ("none", "-", "n/a"):
-            self.mem.run_query(q)
+            self.mem.run_query(q, el)
         if not allow_actions:
+            self.glog.write("coach_apply", el, fields=f, allow_actions=False, notes_for_actor=self.notes)
             return
         if self.cfg.controller_enabled:
             self._ctl_advice(text, el)
@@ -534,6 +660,11 @@ class HarnessAgent:
             self.turn_hold, self.turn_ops, self.turn_until = True, ops, None
         else:
             self.turn_hold, self.turn_ops, self.turn_until = False, None, None
+        self.glog.write("coach_apply", el, fields=f, allow_actions=allow_actions, notes_for_actor=self.notes,
+                        turn_hold=self.turn_hold, turn_ops=fmt_program(ops) if self.turn_hold else None,
+                        controller_changed=(self.ctl.src if self.ctl else None) != before[1],
+                        controller_on=bool(self.ctl and self.ctl.on), query_result=self.mem.query_result if f.get("QUERY") else None,
+                        lessons=list(self.run.lessons))
 
     # =========================================================================================
     # coach-written controllers
@@ -546,6 +677,8 @@ class HarnessAgent:
         head = rest.strip().lower()
         if "def control" not in rest:
             if head.startswith("keep") and self.ctl is not None:
+                if not self.ctl.on:
+                    self.glog.write("controller", el, action="resume")
                 self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
             elif head.startswith(("none", "no", "stop", "n/a", "-")) and self.ctl is not None:
                 self._ctl_stop("the coach said none", el)
@@ -553,6 +686,8 @@ class HarnessAgent:
             return
         src = extract_code(rest, "control")
         if self.ctl is not None and self.ctl.src == src:
+            if not self.ctl.on:
+                self.glog.write("controller", el, action="resume", note="same code")
             self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
             return
         fn, err = compile_controller(src)
@@ -561,11 +696,15 @@ class HarnessAgent:
         if err:
             self.ctl_note = f"your last controller was rejected: {err}"
             self.mem.event(el, "controller rejected: " + err)
+            self.glog.write("controller", el, action="reject", reason=err, source=src)
+            log.info("controller rejected at t=%.0fs: %s", el, err)
             return
         self.ctl = Controller(fn, src, el, self.cfg.ctl_slow_s)
         self.ctl_note = ""
         self.ctl_cur = self.ctl_prev = None
         self.mem.event(el, "controller started")
+        self.glog.write("controller", el, action="start", source=src)
+        log.info("controller started at t=%.0fs (%d lines)", el, src.count("\n") + 1)
 
     def _ctl_stop(self, why: str, el: float) -> None:
         c = self.ctl
@@ -573,6 +712,8 @@ class HarnessAgent:
             return
         if c.on:
             self.mem.event(el, f"controller stopped after {c.n} calls: {why}")
+            self.glog.write("controller", el, action="stop", reason=why, calls=c.n, status=c.status(el))
+            log.info("controller stopped at t=%.0fs after %d calls: %s", el, c.n, why)
         c.on, c.stopped = False, why
         self.ctl_cur = self.ctl_prev = None
         if why.startswith("error"):
@@ -593,6 +734,10 @@ class HarnessAgent:
         if not why and self.ctl_cur is not None:
             line, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.tracker)
             self.mode = "ctl"
+            self.gstats["ctl_calls"] += 1
+            self.gstats["ctl_errors"] += bool(fail)
+            self.glog.write("controller", el, action="call", n=c.n, line=line, error=fail or None, ms=c.last_ms,
+                            found={str(q): len(b) for q, b in c.last_seen.items()})
             if fail:
                 if c.errors < 3:
                     return Action("skip")
@@ -624,7 +769,7 @@ class HarnessAgent:
                              "0-999 grid; static = unchanged for 5 s):\n"
                              + P.palette_text(self.tracker.view, self.tracker.prev, tracker=self.tracker))
         except Exception as e:  # noqa: BLE001
-            print("[gga] palette error:", repr(e)[:160])
+            log.warning("palette error: %r", e)
         if self.ctl is not None:
             parts.append("CONTROLLER: " + self.ctl.status(el) + "\n" + self.ctl.src)
         else:

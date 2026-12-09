@@ -69,7 +69,7 @@ pip install playwright==1.60.0 && playwright install chromium
 GGA_DATA=/path/to/generalist-gaming-agent scripts/run_gga_local.sh off_line 2
 ```
 
-Trace JSONL của từng game được ghi vào `runs/<game>/game_XX.jsonl`, gồm input, lời coach, query và sự kiện.
+Log chi tiết được ghi vào `runs/<game>/` (xem mục **Logs** bên dưới).
 
 Với API, mỗi lần trả lời mất vài giây. Preset `openai` vì vậy giữ phím lâu hơn (`trail_hold_ms=3000`) và để
 controller gánh phần phản xạ nhanh. Nên dùng model nhỏ, `reasoning_effort` thấp cho actor và model mạnh hơn cho coach.
@@ -85,7 +85,11 @@ controller gánh phần phản xạ nhanh. Nên dùng model nhỏ, `reasoning_ef
    * Model `dfranzen/albucino-qwen3-8-flash-next-drafter` (không bắt buộc, giải mã nhanh 2–3 lần)
    * Không bắt buộc: output của notebook `ozertuu/gga-sglang-cache-builder` (`sgl-intel-prebuilt.tar*`) để khởi động nhanh hơn
 3. Accelerator **GPU RTX Pro 6000**, Internet **off**.
-4. Save & Run All, sau đó Submit từ trình xem version.
+4. Save & Run All. Ở lần chạy commit (không phải lúc chấm), notebook chơi lần lượt 4 game mẫu bằng chính agent tổng quát
+   (`SMOKE_TEST = True`, mỗi game `SMOKE_MINUTES = 3`; đặt 10 nếu muốn chơi trọn game), in báo cáo từng game và
+   lưu `runs.zip`. Harness cục bộ của GGA **không trả điểm**: điểm thật chỉ có sau khi Submit, và điểm public
+   là trung bình của 16 game (4 game mẫu cộng 12 game ẩn).
+5. Submit từ trình xem version.
 
 Notebook cài và khởi động server ở chế độ nền. Ô cuối luôn gọi `GGAInferenceServer().run()` trước mốc
 13,5 phút (giới hạn khởi động là 15 phút). Nếu model chưa sẵn sàng, agent chơi các probe chung cho tới khi model trả lời.
@@ -110,9 +114,52 @@ dùng tiền tố `GGA_ACTOR_<...>` và `GGA_COACH_<...>`. Ví dụ:
 | `GGA_COACH_EVERY_S` | chu kỳ gọi coach (giây game) |
 | `GGA_TRAIL_HOLD_MS` | thời gian giữ phím cuối chương trình |
 | `GGA_CONTROLLER_ENABLED`, `GGA_PROBE_ENABLED`, `GGA_ACTOR_ENABLED` | bật/tắt từng tầng (để ablation) |
-| `GGA_LOG_DIR`, `GGA_VERBOSE` | ghi trace, in log |
+| `GGA_LOG_DIR`, `GGA_LOG_IMAGES`, `GGA_LOG_FRAME_EVERY_S`, `GGA_LOG_STEPS`, `GGA_VERBOSE` | log (xem mục 4) |
 
-## 4. Kiểm thử
+## 4. Logs để phân tích lại
+
+Đặt `GGA_LOG_DIR=<thư mục>` (script local và smoke test trên Kaggle tự đặt sẵn). Mỗi lần chạy sinh ra:
+
+```
+<thư mục>/
+  run.json                 cấu hình (đã che API key), phiên bản, thời điểm
+  run_summary.json         một dòng tổng kết cho mỗi game, ghi lại sau mỗi game
+  game_00/
+    trace.jsonl            mọi bản ghi của game, mỗi dòng là một JSON
+    summary.json           tổng kết game
+    images/                ảnh đúng như đã gửi cho coach (và cho actor nếu GGA_LOG_IMAGES=all), cộng frame gốc mỗi 2 s
+```
+
+Bản ghi nào cũng có `kind`, `t` (giây game), `wall` (giây thực từ đầu game) và `seq` (thứ tự).
+
+| `kind` | Nội dung |
+|---|---|
+| `game_start` | brief, controls, kích thước viewport, các tool, model đang dùng, lessons mang từ game trước |
+| `step` | mỗi điểm quyết định (200 ms): độ thay đổi màn hình, vùng crop, mode được chọn, tool gửi đi, thời gian tính toán, độ trễ ước lượng, actor/coach có đang bận không |
+| `input` | chương trình input đã gửi: id, nguồn (`probe`/`actor`/`coach`/`ctl`/`unstick`), dòng lệnh, tool, số bước, thời gian commit |
+| `input_result` | hiệu ứng của input đó sau khi chạy xong: change, active, bị từ chối, đổi cảnh, thời gian chạy |
+| `llm` | mỗi lần gọi model: vai trò, model, độ trễ, token, finish reason, **toàn bộ prompt**, file ảnh, **toàn bộ phản hồi và reasoning**, lỗi, phản hồi có được dùng không (hay bị bỏ vì cũ hoặc đã sang game khác) |
+| `coach_apply` | các trường coach trả về và harness đã làm gì với chúng (ghi chú cho actor, MODE, controller, query) |
+| `controller` | start / stop / reject / resume kèm mã nguồn và lý do; mỗi lần gọi controller (lệnh trả về, ms, lỗi, số đối tượng tìm thấy) |
+| `query` | biểu thức QUERY và kết quả |
+| `frame` | frame gốc được lấy mẫu (file trong `images/`) |
+| `event` | đổi cảnh, trim hội thoại, unstick, lỗi model, lỗi agent kèm traceback |
+| `game_end` | toàn bộ số liệu của game (giống `summary.json`) |
+
+Đọc lại:
+
+```bash
+python -m gga_harness.report runs/off_line              # tổng kết mỗi game
+python -m gga_harness.report runs/off_line --timeline 0 # dòng thời gian: input, hiệu ứng, coach, controller, query
+python -m gga_harness.report runs/off_line --llm 0 --role coach   # mọi prompt và phản hồi của coach
+```
+
+Hoặc đưa vào pandas: `pd.DataFrame(gga_harness.report.load("runs/.../trace.jsonl"))`.
+Đặt `GGA_VERBOSE=1` để in thêm log dễ đọc ra console (game bắt đầu/kết thúc, mỗi lời coach, controller, lỗi).
+Trên Kaggle, lần chạy commit đóng gói toàn bộ log thành `/kaggle/working/runs.zip` (tải ở tab Output).
+Trong lần chạy chấm điểm (rerun), log bị tắt vì không ai xem được output của lần đó.
+
+## 5. Kiểm thử
 
 ```bash
 python -m pytest -q tests

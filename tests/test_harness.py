@@ -183,3 +183,32 @@ def test_unstick_escapes_a_screen_that_ignores_the_model():
         srv.shutdown()
     assert any(e["src"] == "unstick" for e in agent.mem.log)
     assert game.started
+
+
+def test_trace_report(tmp_path):
+    import json
+
+    from gga_harness.report import load, summarize
+    srv, url = start_server()
+    cfg = HarnessConfig.preset_kaggle(base_url=url, model="mock")
+    cfg.log_dir = str(tmp_path)
+    agent = HarnessAgent(cfg)
+    try:
+        Runner(agent, CoinGame(seed=6), seconds=8.0).run()
+    finally:
+        agent.close()
+        srv.shutdown()
+    game = tmp_path / "game_00"
+    recs = load(game / "trace.jsonl")
+    kinds = {r["kind"] for r in recs}
+    assert {"game_start", "step", "input", "input_result", "llm", "coach_apply", "controller", "query",
+            "frame", "game_end"} <= kinds, kinds
+    coach = next(r for r in recs if r["kind"] == "llm" and r["role"] == "coach")
+    assert coach["prompt"] and coach["reply"] and coach["images"] and (game / coach["images"][0]).exists()
+    assert all("seq" in r and "wall" in r for r in recs)
+    summary = json.loads((game / "summary.json").read_text())
+    assert summary["coach_replies"] >= 1 and summary["inputs_by_source"]
+    assert json.loads((tmp_path / "run.json").read_text())["config"]["actor"]["model"] == "mock"
+    assert len(json.loads((tmp_path / "run_summary.json").read_text())) == 1
+    s = summarize(game / "trace.jsonl")
+    assert s["inputs_by_source"].get("probe") and s["score_readings"] and s["llm_latency_s"]["coach"]["n"] >= 1

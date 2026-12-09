@@ -54,7 +54,8 @@ from pathlib import Path
 NOTEBOOK_START = time.time()
 RERUN = os.getenv('KAGGLE_IS_COMPETITION_RERUN', '').strip().lower() in {'1', 'true'}
 SERVE_DEADLINE_S = 13.5 * 60     # start the GGA server by then, ready or not (hard limit: 15 min)
-SMOKE_TEST = False               # commit run only: play one sample game for 1 minute after the model is up
+SMOKE_TEST = True                # commit run only (never in the rerun): play the 4 sample games
+SMOKE_MINUTES = 3                # per game; 10 = a full game
 WORK = Path('/kaggle/working'); WORK.mkdir(parents=True, exist_ok=True)
 
 root = Path('/kaggle/input')
@@ -100,13 +101,45 @@ class Agent(HarnessAgent):
 """
 
 WAIT = """
-# 4. Wait for the model (the agent plays generic probes until it answers), optional smoke test.
+# 4. Wait for the model (the agent plays generic probes until it answers).
+#    Commit run only: play the 4 sample games with the same general agent and print what it did.
+#    (Local GGA runs report no score; the real score only comes from Submit. The agent has no code for
+#    these games: they are a test of the general harness, exactly like the hidden ones.)
+import json
 ok = SERVER.wait(NOTEBOOK_START + SERVE_DEADLINE_S) if not SERVER_ERROR else False
 print(f'model ready={ok} at {time.time() - NOTEBOOK_START:.0f}s; errors={SERVER_ERROR}')
+
+def sample_games():
+    ids = []
+    try:
+        data = json.loads((harness_root / 'games.json').read_text())
+        items = data if isinstance(data, list) else data.get('games', data)
+        if isinstance(items, dict):
+            items = [dict(v, game_id=k) if isinstance(v, dict) else {'game_id': k} for k, v in items.items()]
+        for g in items:
+            gid = g.get('game_id') or g.get('id') or g.get('name') if isinstance(g, dict) else g
+            if gid:
+                ids.append(str(gid))
+    except Exception as e:
+        print('games.json not readable:', repr(e)[:120])
+    if not ids and (harness_root / 'assets').is_dir():
+        ids = sorted(p.name for p in (harness_root / 'assets').iterdir() if p.is_dir())
+    return ids or ['asteroid_capital', 'blarglike', 'cavebots', 'off_line']
+
 if not RERUN and SMOKE_TEST and ok:
     chromium.wait()
-    subprocess.run([sys.executable, '-m', 'gga.game', '--game', 'off_line', '--agent', str(WORK / 'agent.py'),
-                    '--minutes', '1'], cwd=str(harness_root), env=dict(os.environ, GGA_HEADLESS='1'))
+    from gga_harness.report import print_report
+    for gid in sample_games()[:4]:
+        print(f'--- playing {gid} for {SMOKE_MINUTES} min')
+        env = dict(os.environ, GGA_HEADLESS='1', GGA_LOG_DIR=str(WORK / 'runs' / gid), GGA_VERBOSE='1')
+        r = subprocess.run([sys.executable, '-m', 'gga.game', '--game', gid, '--agent', str(WORK / 'agent.py'),
+                            '--minutes', str(SMOKE_MINUTES)], cwd=str(harness_root), env=env,
+                           capture_output=True, text=True)
+        print((r.stdout or '')[-3000:], (r.stderr or '')[-3000:] if r.returncode else '')
+    print_report(WORK / 'runs')
+    import shutil
+    shutil.make_archive(str(WORK / 'runs'), 'zip', str(WORK / 'runs'))   # download runs.zip from the Output tab
+    print('logs: /kaggle/working/runs/<game>/game_00/trace.jsonl, images/, summary.json  (runs.zip)')
 """
 
 SERVE = """

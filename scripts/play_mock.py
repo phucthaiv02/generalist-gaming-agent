@@ -44,7 +44,7 @@ def main() -> None:
     print("actor:", agent.actor_client.stats.summary())
     print("coach:", agent.coach_client.stats.summary())
     print("lessons:", agent.run.lessons)
-    print(f"trace: {args.log_dir}/game_00.jsonl")
+    print(f"logs: {args.log_dir}/  ->  python -m gga_harness.report {args.log_dir} [--timeline 0 | --llm 0]")
 
 
 if __name__ == "__main__":

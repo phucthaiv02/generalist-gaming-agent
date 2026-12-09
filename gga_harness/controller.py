@@ -120,6 +120,7 @@ class Controller:
         self.last, self.last_t, self.err, self.on, self.stopped = "", -1e9, "", True, ""
         self.trace: collections.deque = collections.deque(maxlen=self.TRACE)
         self.last_seen: dict = {}
+        self.last_ms = 0.0
 
     def call(self, cur, prev, t: float, tracker=None):
         """(command line, '') or (None, failure).  '' means keep the current input."""
@@ -132,6 +133,7 @@ class Controller:
         except BaseException as e:  # noqa: BLE001
             why = f"{type(e).__name__}: {str(e)[:100]}"
         dt = time.perf_counter() - t0
+        self.last_ms = round(dt * 1000, 2)
         self.n += 1
         if not why and dt > self.slow_s:
             why = f"call took {dt * 1000:.0f} ms"
