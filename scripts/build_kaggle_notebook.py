@@ -63,7 +63,7 @@ LOCAL_EVAL = 'local'             # commit run only (never in the rerun):
 MAKE_SUBMITTABLE = False         # commit run: also start GGAInferenceServer so the version gets the placeholder
                                  # submission.parquet the Submit button needs (the rerun always serves)
 SMOKE_MINUTES = 3
-LOCAL_REPEATS = 1                # 'local': play each sample game this many times (different seeds; ~11 min each)
+LOCAL_REPEATS = 2                # 'local': play each sample game this many times (different seeds; ~11 min each)
 LOCAL_WAIT_S = 45 * 60           # commit run: how long to wait for the model before the local evaluation
 WORK = Path('/kaggle/working'); WORK.mkdir(parents=True, exist_ok=True)
 
