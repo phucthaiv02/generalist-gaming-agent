@@ -707,7 +707,9 @@ class HarnessAgent:
         mode = (f.get("MODE", "").lower().split() or [""])[0]
         ops = parse_program("ACT: " + f["ACT"]) if f.get("ACT") else []
         busy = self.ctl is not None and self.ctl.on
-        if mode.startswith("turn") and ops and uses_mouse(ops) and not busy:
+        taps_only = bool(ops) and len(ops) <= 8 and all(o["op"] == "tap" or (o["op"] == "wait" and o["ms"] <= 600)
+                                                        for o in ops) and any(o["op"] == "tap" for o in ops)
+        if mode.startswith("turn") and ops and (uses_mouse(ops) or taps_only) and not busy:
             self.turn_hold, self.turn_ops, self.turn_until = True, ops, None
         else:
             self.turn_hold, self.turn_ops, self.turn_until = False, None, None
@@ -755,7 +757,10 @@ class HarnessAgent:
             self.glog.write("controller", el, action="reject", reason=err, source=src)
             log.info("controller rejected at t=%.0fs: %s", el, err)
             return
+        old_mem = self.ctl.mem if self.ctl is not None else None
         self.ctl = Controller(fn, src, el, self.cfg.ctl_slow_s)
+        if old_mem:
+            self.ctl.mem = old_mem          # a revised controller keeps what the previous one learned
         self.ctl_note = ""
         self.ctl_cur = self.ctl_prev = None
         self.mem.event(el, "controller started")

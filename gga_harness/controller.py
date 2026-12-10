@@ -32,7 +32,7 @@ def control(s):
         return 'hold Mouse 500 500'
     f = s.nearest(foes, p.x, p.y)
     return f"hold {'a' if f.x > p.x else 'd'}+Mouse {f.x} {f.y}"
-CODE: keep keeps the running controller (and resumes it after a pause); CODE: none stops it. Menus, puzzles, idle / clicker and management games: CODE: none."""
+CODE: keep keeps the running controller (and resumes it after a pause); CODE: none stops it. While the running controller plays well, answer CODE: keep; send new code only to fix a problem CONTROLLER shows (s.mem carries over to the new code). Menus, puzzles, turn-based games where every move costs (moves, battery, turns), idle / clicker and management games: CODE: none, and make the moves yourself in ACT."""
 
 
 class CtlState:

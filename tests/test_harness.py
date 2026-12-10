@@ -228,3 +228,15 @@ def test_unlabeled_controller_block_is_used_and_restart_guard():
     assert agent.restart_blocked == 1
     assert [o["op"] for o in agent._guard_restart(ops, 12.0, "coach")] == ["tap", "hold"]  # the coach may restart
     assert len(agent._guard_restart(ops, 31.0, "ctl")) == 2
+
+
+def test_keyboard_turns_mode_and_controller_memory_carry_over():
+    agent = HarnessAgent(HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="mock"))
+    agent._apply_advice("SCREEN: grid\nMODE: turns\nACT: tap ArrowDown; tap ArrowRight\nCODE: none", 3.0, True)
+    assert agent.turn_hold and [o["op"] for o in agent.turn_ops] == ["tap", "tap"]
+    agent._apply_advice("SCREEN: grid\nMODE: turns\nACT: hold ArrowRight 800\nCODE: none", 4.0, True)
+    assert not agent.turn_hold                      # holds still play live
+    agent._apply_advice("MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    s.mem['n'] = s.mem.get('n', 0) + 1\n    return ''\n```", 5.0, True)
+    agent.ctl.mem["seen"] = 7
+    agent._apply_advice("MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```", 6.0, True)
+    assert agent.ctl.mem.get("seen") == 7 and "ArrowLeft" in agent.ctl.src

@@ -41,8 +41,8 @@ PRIORS = """Priors that hold in almost every game:
 
 MODE_DOC = """MODE says who plays between your replies.
   live: the game moves on its own (action, shooters, racing, platformers, rhythm, idle/clicker games) or many quick moves beat a few careful ones (2048-like merges are always live): a fast player follows your PLAN several times a second.
-  turns: nothing changes until an input is made, each move counts, and moves are made with the mouse (puzzles with limited moves, board and card games, turn-based strategy, golf/aiming between shots): ONLY your ACT runs, once, and your next message comes when the screen settles.
-An ACT with no click or drag always plays live. When unsure, say live."""
+  turns: nothing changes until an input is made and each move counts (puzzles with limited moves, board and card games, turn-based strategy and dungeons, golf/aiming between shots): ONLY your ACT runs, once, and your next message comes when the screen settles. In turns mode ACT is your next few moves: clicks / drags, or up to 8 key taps (tap ArrowDown; tap ArrowDown; tap ArrowRight).
+Any other ACT (holds, long programs) plays live. When unsure, say live."""
 
 FORMAT = """Reply in exactly this format, one short line each (CODE may span several lines):
 SCREEN: what is on screen now
