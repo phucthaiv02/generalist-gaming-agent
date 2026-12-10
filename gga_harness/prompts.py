@@ -46,12 +46,12 @@ Any other ACT (holds, long programs) plays live. When unsure, say live."""
 
 FORMAT = """Reply in exactly this format, one short line each (CODE may span several lines):
 SCREEN: what is on screen now
-SCORE: the score, money or level shown, or ?
+SCORE: the game's main number as shown (score, money, time survived...), the number first, or ?
 LEARNED: the rules and facts established so far (carry earlier ones forward while they hold) and what your last inputs did
 PLAN: the best concrete tactic for the next 30 seconds (where to click, which keys, what to avoid)
 MODE: live or turns
 ACT: one line of commands to run now
-CODE: none, keep, or a controller in a ```python block (fast real-time games only)
+CODE: none, keep, revert vN, or a controller in a ```python block (fast real-time games only)
 QUERY: none, or one Python expression over the game log (answer comes in your next message)"""
 
 SYSTEM_COACH = f"""{TASK}

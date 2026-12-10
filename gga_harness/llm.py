@@ -78,13 +78,14 @@ class ChatClient:
 
     # ------------------------------------------------------------------------------------------
     def _body(self, messages: list[dict], max_tokens: int | None, stop: list[str] | None,
-              thinking: bool | None) -> dict:
+              thinking: bool | None, thinking_budget: int | None = None) -> dict:
         ep = self.ep
         think = ep.thinking if thinking is None else thinking
         n = int(max_tokens or ep.max_tokens)
         body: dict[str, Any] = {"model": ep.model, "messages": messages}
         if ep.provider == "local":
-            body["max_tokens"] = n + (ep.thinking_budget if think else 0)
+            budget = ep.thinking_budget if thinking_budget is None else int(thinking_budget)
+            body["max_tokens"] = n + (budget if think else 0)
             body["chat_template_kwargs"] = {"enable_thinking": bool(think), "preserve_thinking": True}
             body["skip_special_tokens"] = True
             if ep.temperature is not None:
@@ -117,9 +118,11 @@ class ChatClient:
             return json.loads(r.read())
 
     def chat(self, messages: list[dict], *, max_tokens: int | None = None, stop: list[str] | None = None,
-             thinking: bool | None = None, timeout: float | None = None) -> ChatResult:
+             thinking: bool | None = None, timeout: float | None = None,
+             thinking_budget: int | None = None) -> ChatResult:
+        """``thinking_budget`` overrides the endpoint's reasoning allowance for this call (local models only)."""
         t0 = time.time()
-        body = self._body(messages, max_tokens, stop, thinking)
+        body = self._body(messages, max_tokens, stop, thinking, thinking_budget)
         for attempt in range(3):
             try:
                 data = self._post(body, timeout or self.ep.timeout_s)

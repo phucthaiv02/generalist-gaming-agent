@@ -19,6 +19,8 @@ Nguyên tắc:
 step() mỗi 200 ms, không bao giờ chờ model
 ├── Perception: crop vùng game, đo thay đổi, gán hiệu ứng cho đúng lệnh, tracker tìm "player"
 ├── Memory (PRO-LONG): log đầy đủ mọi input và hiệu ứng, journal ghi chú, lessons giữa các game
+├── Màn hình đã biết: màn xuất hiện sau một lần đổi cảnh và đứng yên (menu, game over, qua màn)
+│   được nhớ cùng input đã thoát khỏi nó; khi gặp lại, harness bấm lại ngay không chờ model
 ├── Tầng nhanh, theo thứ tự ưu tiên
 │   1. controller `control(s)` do coach viết (chạy 5 Hz, sandbox, chạy thử trước khi bật)
 │   2. MODE turns: chỉ chạy ACT của coach rồi chờ màn hình ổn định
@@ -35,6 +37,7 @@ step() mỗi 200 ms, không bao giờ chờ model
 | `gga_harness/agent.py` | `HarnessAgent`: vòng lặp chính, ưu tiên các tầng, coach và actor chạy nền |
 | `gga_harness/commands.py` | Ngôn ngữ lệnh gọn (`hold ArrowRight 500; tap Space`) và bộ biên dịch sang tool GGA (`sequence`, `click`, ...) |
 | `gga_harness/controller.py` | Controller do model viết: API `s.find / s.moving / s.me / s.lead ...` |
+| `gga_harness/strategy.py` | Màn hình đã biết (`EscapeMemory`), các phiên bản controller và điểm đọc được khi mỗi bản chạy (`ControllerLibrary`), đọc số từ SCORE |
 | `gga_harness/memory.py` | Programmatic memory và `QUERY:` để truy vấn log bằng Python |
 | `gga_harness/perception.py` | Crop, ảnh CHANGES, palette/blob dạng chữ, tracker |
 | `gga_harness/sandbox.py` | Sandbox cho code của model (AST check, giới hạn số dòng) |
@@ -117,7 +120,9 @@ dùng tiền tố `GGA_ACTOR_<...>` và `GGA_COACH_<...>`. Ví dụ:
 | `GGA_BASE_URL` / `OPENAI_BASE_URL` | endpoint OpenAI-compatible khác (vLLM, SGLang, proxy) |
 | `GGA_COACH_EVERY_S` | chu kỳ gọi coach (giây game) |
 | `GGA_TRAIL_HOLD_MS` | thời gian giữ phím cuối chương trình |
-| `GGA_CONTROLLER_ENABLED`, `GGA_PROBE_ENABLED`, `GGA_ACTOR_ENABLED` | bật/tắt từng tầng (để ablation) |
+| `GGA_CONTROLLER_ENABLED`, `GGA_PROBE_ENABLED`, `GGA_ACTOR_ENABLED`, `GGA_ESCAPE_ENABLED` | bật/tắt từng tầng (để ablation) |
+| `GGA_COACH_LIVE_BUDGET` | số token suy nghĩ của coach khi controller đang chơi (Kaggle: 800, 0 = như thường) |
+| `GGA_CTL_REVERT`, `GGA_CTL_REVERT_S` | controller mới hỏng ngay (< 15 s) thì quay về bản có điểm đọc cao nhất |
 | `GGA_LOG_DIR`, `GGA_LOG_IMAGES`, `GGA_LOG_FRAME_EVERY_S`, `GGA_LOG_STEPS`, `GGA_VERBOSE` | log (xem mục 4) |
 
 ## 4. Logs để phân tích lại
@@ -162,6 +167,17 @@ Hoặc đưa vào pandas: `pd.DataFrame(gga_harness.report.load("runs/.../trace.
 Đặt `GGA_VERBOSE=1` để in thêm log dễ đọc ra console (game bắt đầu/kết thúc, mỗi lời coach, controller, lỗi).
 Trên Kaggle, lần chạy commit đóng gói toàn bộ log thành `/kaggle/working/runs.zip` (tải ở tab Output).
 Trong lần chạy chấm điểm (rerun), log bị tắt vì không ai xem được output của lần đó.
+
+### Điểm ước lượng khi chạy local
+
+`gga.game` local không trả điểm (reader bị giữ lại), nên `local_eval` tính thêm `proxy_score`: số lớn nhất coach
+đọc được trên màn hình, chuẩn hoá bằng `reference`/`floor` trong `games.json` (cùng công thức của cuộc thi).
+Đây chỉ là ước lượng (coach có thể đọc sai hoặc đọc nhầm con số khác). `evaluate(..., repeats=N)` (notebook:
+`LOCAL_REPEATS`) chơi mỗi game N lần với seed khác nhau vì một lần chạy rất nhiễu.
+
+`games.json` chỉ dùng để **đo**; agent không bao giờ đọc nó. 4 game mẫu là để kiểm tra vòng lặp chung có
+chạy đúng không, không phải mục tiêu để tối ưu: mọi thay đổi trong harness phải là cơ chế chung, không dựa vào
+tên, luật hay hình ảnh của một game cụ thể.
 
 ## 5. Kiểm thử
 

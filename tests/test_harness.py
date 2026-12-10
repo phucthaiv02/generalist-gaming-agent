@@ -240,3 +240,86 @@ def test_keyboard_turns_mode_and_controller_memory_carry_over():
     agent.ctl.mem["seen"] = 7
     agent._apply_advice("MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```", 6.0, True)
     assert agent.ctl.mem.get("seen") == 7 and "ArrowLeft" in agent.ctl.src
+
+
+def test_score_value_parsing():
+    from gga_harness.strategy import score_value
+    assert score_value("1,250") == 1250
+    assert score_value("$3,550 (best $4,000)") == 3550
+    assert score_value("Score: 46, best 93") == 46
+    assert score_value("4:05 survived") == 245
+    assert score_value("?") is None and score_value("") is None and score_value("no number") is None
+    assert score_value("12.5 m") == 12.5
+
+
+def test_known_screen_is_left_at_once():
+    """A title screen that comes back after every death: once an input has left it, the harness replays that
+    input itself instead of waiting for a model (here there is no model at all)."""
+    import io
+    from PIL import Image, ImageDraw
+    from mock_env import CoinGame, Runner
+
+    class DyingGame(CoinGame):
+        def __init__(self):
+            super().__init__(seed=3)
+            self.play_frames, self.deaths, self.restarts = 0, [], []
+
+        def tick(self, keys, clicks):
+            was = self.started
+            if not self.started:
+                self.started = "Space" in keys            # only Space leaves the title screen
+            else:
+                super().tick(keys, clicks)
+            if self.started and not was:
+                self.restarts.append(self.frame)
+            if self.started:
+                self.play_frames += 1
+                if self.play_frames >= 80:            # dies after 4 s of play
+                    self.started, self.play_frames = False, 0
+                    self.deaths.append(self.frame)
+            self.frame = getattr(self, "frame", 0) + 1
+
+        def render(self):
+            if self.started:
+                return super().render()
+            im = Image.new("RGB", (self.W, self.H), (230, 230, 240))   # a title screen unlike the game
+            ImageDraw.Draw(im).text((330, 280), "PRESS SPACE", fill=(0, 0, 0))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=80)
+            return buf.getvalue()
+
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
+    agent = HarnessAgent(cfg)
+    game = DyingGame()
+    game.frame = 0
+    Runner(agent, game, seconds=40.0, realtime=False).run()
+    esc = [e for e in agent.mem.log if e["src"] == "escape"]
+    assert esc, "the known title screen was never replayed"
+    assert agent.escapes.items and agent.escapes.items[0]["ok"] >= 1
+    # after the escape is known, each death is followed by a restart within ~1.5 s (30 frames)
+    late = [d for d in game.deaths if d > game.deaths[1]] if len(game.deaths) > 2 else []
+    assert late
+    for d in late:
+        nxt = [r for r in game.restarts if r > d]
+        assert nxt and nxt[0] - d <= 30, (d, nxt[:1])
+
+
+def test_controller_versions_revert_and_fallback():
+    from gga_harness.strategy import ControllerLibrary
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
+    agent = HarnessAgent(cfg)
+    good = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```"
+    bad = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft' if s.t < 1 else 1/0\n```"
+    agent._ctl_advice(good, 10.0)
+    assert agent.ctl.version == 1
+    agent.ctl_lib.get(1)["readings"] += [(12.0, 5.0), (40.0, 30.0)]
+    agent._ctl_advice(bad, 45.0)
+    assert agent.ctl.version == 2 and agent.ctl_lib.seconds(agent.ctl_lib.get(1), 45.0) == 35.0
+    agent._ctl_stop("error: ZeroDivisionError", 47.0)       # v2 broke after 2 s -> back to v1
+    assert agent.ctl is not None and agent.ctl.version == 1 and agent.ctl.on
+    assert agent.ctl_lib.get(2).get("broken")
+    agent._ctl_advice("CODE: revert v2", 50.0)
+    assert agent.ctl.version == 2
+    table = agent.ctl_lib.table(60.0)
+    assert "v1:" in table and "best 30" in table and "v2 (running)" in table
+    assert isinstance(ControllerLibrary().table(0.0), str)

@@ -27,6 +27,7 @@ from .llm import ChatClient, Worker, user_message
 from .memory import GameMemory, RunMemory
 from .prompts import RECONSIDER, REFLECT, SYSTEM_ACT, SYSTEM_COACH
 from .sandbox import extract_code
+from .strategy import ControllerLibrary, EscapeMemory, score_value
 from .tracelog import RunLog
 
 log = logging.getLogger("gga")
@@ -38,6 +39,8 @@ MENU_RE = re.compile(r"title|menu|start screen|splash|press (any key|a key|space
                      r"click (to |on )?(start|play|begin|continue)|tap to (start|play)|play button|start button|"
                      r"game ?over|you (died|lose|lost)|try again|retry|continue\?|paused|level (complete|cleared|select)|"
                      r"stage clear|victory|you win|dialog|pop-?up|modal|enter (your )?name|loading", re.I)
+ESCAPE_VERDICT_S = 2.5   # a replayed escape that changes no scene within this long counts as failed
+ESCAPE_LEARN_S = 3.0     # a scene change this soon after an input sent from a still, fresh screen credits it
 RESTART_EVERY_S = 20.0   # a key the brief names as restart/reset is let through at most this often (ctl/actor)
 _K = r"['\"‘’“”]?([A-Za-z0-9]|Space|Enter|Esc(?:ape)?|Backspace|Tab)['\"‘’“”]?"
 RESTART_RES = [re.compile(r"(?:press|hit|tap|push)\s+(?:the\s+)?" + _K + r"(?:\s+key)?\s+(?:to|=|:)\s*(?:re-?start|reset|retry|try again|play again|new game)", re.I),
@@ -140,6 +143,12 @@ class HarnessAgent:
         self.restart_keys = None
         self.restart_last_t = -1e9
         self.restart_blocked = 0
+        self.escapes = EscapeMemory()
+        self.entry_small = None       # the screen as it looked right after the last scene change
+        self.quiet_t = 0.0            # last game time the screen moved noticeably
+        self.esc_pending = None       # (item, sent at) of a replay waiting for its verdict
+        self.esc_last_t = -1e9
+        self.ctl_lib = ControllerLibrary()
 
     # =========================================================================================
     # public interface
@@ -187,6 +196,10 @@ class HarnessAgent:
             "step_compute_ms_p50": pct(g["step_ms"], 0.5), "step_compute_ms_p90": pct(g["step_ms"], 0.9),
             "score_readings": self.mem.scores[-20:], "last_notes": self.notes, "events": self.mem.events[-40:],
             "crop_box": self.crop.box, "lessons_after_game": list(self.run.lessons),
+            "known_screens": [{k: it[k] for k in ("id", "cmd", "uses", "ok", "fails", "learned")} for it in self.escapes.items],
+            "controller_versions": [{"v": v["v"], "played_s": round(self.ctl_lib.seconds(v, self.last_el if self.last_el != float("inf") else 0.0), 1),
+                                     **self.ctl_lib.stats(v), "stops": v["stops"], "broken": bool(v.get("broken"))}
+                                    for v in self.ctl_lib.versions],
             "actor_tokens": self.actor_client.stats.summary(), "coach_tokens": self.coach_client.stats.summary(),
         }
 
@@ -336,6 +349,11 @@ class HarnessAgent:
             log.warning("tracker error: %r", e)
             self.ctl_view_now = None
 
+        # --- known screens: learn which input leaves them, replay it when they come back --------
+        act = self._escape(el, small, delta, scene, W, H, skey)
+        if act is not None:
+            return act
+
         # --- model availability (local server may still be loading) --------------------------
         if not self.model_ready:
             if time.time() - self._health_t > 3.0:
@@ -413,6 +431,56 @@ class HarnessAgent:
         return Action("skip")
 
     # =========================================================================================
+    # known screens (menus, game over, level complete): the input that left one is replayed at once
+    # =========================================================================================
+    def _fresh_still(self, el) -> bool:
+        """The screen is still the one that appeared with the last scene change, and has sat still."""
+        return (self.entry_small is not None and self.prev_small is not None
+                and P.mean_change(self.entry_small, self.prev_small) < EscapeMemory.MATCH
+                and el - self.quiet_t >= self.cfg.escape_wait_s)
+
+    def _escape(self, el, small, delta, scene, W, H, skey):
+        if not self.cfg.escape_enabled:
+            return None
+        if delta >= self.cfg.escape_still_eps or self.prev_small_before is None:
+            self.quiet_t = el
+        pend = self.esc_pending
+        if pend is not None:
+            if scene and el > pend[1]:
+                self.escapes.verdict(pend[0], True)
+                self.esc_pending = None
+                self.mem.event(el, f"known screen #{pend[0]['id']} left with {pend[0]['cmd'][:40]}")
+            elif el - pend[1] > ESCAPE_VERDICT_S + self.lat_est:
+                self.escapes.verdict(pend[0], False)
+                self.esc_pending = None
+                self.mem.event(el, f"replay on known screen #{pend[0]['id']} did nothing", cmd=pend[0]["cmd"],
+                               fails=pend[0]["fails"])
+        if scene or self.entry_small is None:
+            e = self.run_entry
+            if (scene and e is not None and e.get("_esc") is not None and e["src"] != "escape"
+                    and el - e["t"] <= ESCAPE_LEARN_S + self.lat_est):
+                ops = parse_program(e["cmd"])
+                if ops:
+                    it = self.escapes.learn(e["_esc"], ops, e["cmd"], el)
+                    self.glog.write("escape", el, action="learn", id=it["id"], cmd=e["cmd"], src=e["src"],
+                                    learned=it["learned"])
+            self.entry_small = small
+            return None
+        if (self.esc_pending is not None or not self.escapes.items or el - self.esc_last_t < ESCAPE_VERDICT_S
+                or not self._fresh_still(el)):
+            return None
+        if self.run_entry is not None and el + self.lat_est < self.commit_until - 0.05:
+            return None
+        it = self.escapes.match(small)
+        if it is None:
+            return None
+        it["uses"] += 1
+        self.esc_pending, self.esc_last_t = (it, el), el
+        self.mode = "escape"
+        self.glog.write("escape", el, action="replay", id=it["id"], cmd=it["cmd"], uses=it["uses"], ok=it["ok"])
+        return self._send(it["ops"], W, H, el, skey, "escape")
+
+    # =========================================================================================
     # sending inputs
     # =========================================================================================
     def _guard_restart(self, ops, el, src):
@@ -448,6 +516,8 @@ class HarnessAgent:
         e["_commit"] = min(self.last_prog_s, self.cfg.commit_max_s) if action.tool == "sequence" else 0.0
         if src in ("actor", "coach") and ops:
             e["_ops"] = ops
+        if ops and src != "escape" and self._fresh_still(el):
+            e["_esc"] = self.entry_small     # sent from a still screen that appeared with a scene change
         if self.run_entry is not None and self.run_entry.get("_ops") and (self.run_entry["active"] >= self.cfg.frozen_eps):
             self.last_good = self.run_entry["_ops"]
         self.next_entry = e
@@ -624,6 +694,9 @@ class HarnessAgent:
         if self.turn_hold:
             text.append("MODE turns: only your ACT lines play; nothing else touched the game since your last reply.")
         text.append(self._ctl_brief(el))
+        known = self.escapes.describe()
+        if known:
+            text.append("KNOWN SCREENS (the harness presses the input that left them as soon as they come back): " + known)
         bb = self.big_before
         if bb is not None and (self.coach_t is None or bb[2] > self.coach_t):
             try:
@@ -658,10 +731,15 @@ class HarnessAgent:
         history = list(self.convo.messages)
         files = ([self.glog.image(im, f"coach_t{el:07.1f}_{i}") for i, (_, im) in enumerate(imgs)]
                  if self.glog.want_images("coach") else [])
-        self.coach_req = {"prompt": prompt, "images": files, "n_images": len(imgs), "history": len(history)}
+        live = self.ctl is not None and self.ctl.on and not self.turn_hold
+        budget = self.cfg.coach_live_budget if live and self.cfg.coach_live_budget > 0 else None
+        self.coach_req = {"prompt": prompt, "images": files, "n_images": len(imgs), "history": len(history), "t": el,
+                          "ctl_v": getattr(self.ctl, "version", None) if self.ctl is not None and self.ctl.on else None,
+                          "thinking_budget": budget}
         self.coach_t = el
         self.coach_fresh = True
-        self.coach_worker.submit(coach_call, self.coach_client, SYSTEM_COACH, history, user, tag=self.epoch, started=el)
+        self.coach_worker.submit(coach_call, self.coach_client, SYSTEM_COACH, history, user, budget,
+                                 tag=self.epoch, started=el)
 
     def _poll_coach(self, el) -> None:
         got = self.coach_worker.take()
@@ -691,6 +769,12 @@ class HarnessAgent:
         f = parse_fields(text)
         before = (self.turn_hold, self.ctl.src if self.ctl else None, bool(self.ctl and self.ctl.on))
         self.mem.add_note(el, f)
+        req = getattr(self, "coach_req", None) or {}
+        val = score_value(f.get("SCORE"))
+        if req.get("ctl_v") and val is not None:
+            v = self.ctl_lib.get(req["ctl_v"])
+            if v is not None:
+                v["readings"].append((round(req.get("t", el), 1), val))
         notes = [f"{k}: {f[k][:450]}" for k in ("SCREEN", "LEARNED", "PLAN") if f.get(k)]
         if notes:
             self.notes = "\n".join(notes)
@@ -734,9 +818,18 @@ class HarnessAgent:
             return
         head = rest.strip().lower()
         if "def control" not in rest:
+            rv = re.match(r"revert\s*(?:to\s*)?v?(\d+)", head)
+            if rv:
+                v = self.ctl_lib.get(int(rv.group(1)))
+                if v is None:
+                    self.ctl_note = f"there is no controller v{rv.group(1)}"
+                else:
+                    self._ctl_install(v, el, "revert")
+                return
             if head.startswith("keep") and self.ctl is not None:
                 if not self.ctl.on:
-                    self.glog.write("controller", el, action="resume")
+                    self.glog.write("controller", el, action="resume", version=getattr(self.ctl, "version", None))
+                    self.ctl_lib.start(self.ctl_lib.get(self.ctl.version), el)
                 self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
             elif head.startswith(("none", "no", "stop", "n/a", "-")) and self.ctl is not None:
                 self._ctl_stop("the coach said none", el)
@@ -746,6 +839,7 @@ class HarnessAgent:
         if self.ctl is not None and self.ctl.src == src:
             if not self.ctl.on:
                 self.glog.write("controller", el, action="resume", note="same code")
+                self.ctl_lib.start(self.ctl_lib.get(self.ctl.version), el)
             self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
             return
         fn, err = compile_controller(src)
@@ -757,15 +851,29 @@ class HarnessAgent:
             self.glog.write("controller", el, action="reject", reason=err, source=src)
             log.info("controller rejected at t=%.0fs: %s", el, err)
             return
+        self._ctl_install(self.ctl_lib.add(src, el), el, "start", fn)
+
+    def _ctl_install(self, v: dict, el: float, how: str, fn=None) -> bool:
+        """Run controller version v (new, reverted to, or fallen back on); s.mem carries over."""
+        if fn is None:
+            fn, err = compile_controller(v["src"])
+            if fn is None:
+                self.ctl_note = f"v{v['v']} could not be restored: {err}"
+                return False
         old_mem = self.ctl.mem if self.ctl is not None else None
-        self.ctl = Controller(fn, src, el, self.cfg.ctl_slow_s)
+        if self.ctl is not None and self.ctl.on:
+            self.ctl_lib.stop(el, "replaced")
+        self.ctl = Controller(fn, v["src"], el, self.cfg.ctl_slow_s)
+        self.ctl.version = v["v"]
         if old_mem:
             self.ctl.mem = old_mem          # a revised controller keeps what the previous one learned
-        self.ctl_note = ""
+        self.ctl_note = "" if how == "start" else f"{how}: now running v{v['v']}"
         self.ctl_cur = self.ctl_prev = None
-        self.mem.event(el, "controller started")
-        self.glog.write("controller", el, action="start", source=src)
-        log.info("controller started at t=%.0fs (%d lines)", el, src.count("\n") + 1)
+        self.ctl_lib.start(v, el)
+        self.mem.event(el, f"controller v{v['v']} {how}")
+        self.glog.write("controller", el, action=how, version=v["v"], source=v["src"] if how == "start" else None)
+        log.info("controller v%d %s at t=%.0fs (%d lines)", v["v"], how, el, v["src"].count("\n") + 1)
+        return True
 
     def _ctl_stop(self, why: str, el: float) -> None:
         c = self.ctl
@@ -777,9 +885,17 @@ class HarnessAgent:
             log.info("controller stopped at t=%.0fs after %d calls: %s", el, c.n, why)
         c.on, c.stopped = False, why
         self.ctl_cur = self.ctl_prev = None
+        v = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+        played = self.ctl_lib.seconds(v, el) if v is not None else 0.0
+        self.ctl_lib.stop(el, why)
         if why.startswith("error"):
             self.ctl_note = f"your last controller was dropped: {why}"
             self.ctl = None
+            if v is not None and self.cfg.ctl_revert and played < self.cfg.ctl_revert_s:
+                v["broken"] = True       # a new version that breaks at once: fall back on the best earlier one
+                best = self.ctl_lib.best(exclude=v, t=el)
+                if best is not None and self._ctl_install(best, el, "fallback"):
+                    self.ctl_note = f"v{v['v']} was dropped ({why[:80]}); the harness went back to v{best['v']}"
 
     def _ctl_step(self, el, delta, refused, W, H, skey):
         c = self.ctl
@@ -832,7 +948,11 @@ class HarnessAgent:
         except Exception as e:  # noqa: BLE001
             log.warning("palette error: %r", e)
         if self.ctl is not None:
-            parts.append("CONTROLLER: " + self.ctl.status(el) + "\n" + self.ctl.src)
+            note = f" [{self.ctl_note}]" if self.ctl_note else ""
+            parts.append(f"CONTROLLER v{getattr(self.ctl, 'version', '?')}: " + self.ctl.status(el) + note + "\n" + self.ctl.src)
         else:
             parts.append("CONTROLLER: none" + (f" ({self.ctl_note})" if self.ctl_note else ""))
+        table = self.ctl_lib.table(el)
+        if table:
+            parts.append(table)
         return "\n".join(parts)

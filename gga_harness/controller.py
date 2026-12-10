@@ -32,7 +32,7 @@ def control(s):
         return 'hold Mouse 500 500'
     f = s.nearest(foes, p.x, p.y)
     return f"hold {'a' if f.x > p.x else 'd'}+Mouse {f.x} {f.y}"
-CODE: keep keeps the running controller (and resumes it after a pause); CODE: none stops it. While the running controller plays well, answer CODE: keep; send new code only to fix a problem CONTROLLER shows (s.mem carries over to the new code). Menus, puzzles, turn-based games where every move costs (moves, battery, turns), idle / clicker and management games: CODE: none, and make the moves yourself in ACT."""
+CODE: keep keeps the running controller (and resumes it after a pause); CODE: none stops it; CODE: revert vN brings back earlier version N (see CONTROLLER VERSIONS). While the running controller plays well, answer CODE: keep; send new code only to fix a problem CONTROLLER shows (s.mem carries over to the new code). Judge a version on ~30 s of play and its score readings before replacing it; if a newer version scores worse than an older one, revert to the older one instead of writing a third. Menus, puzzles, turn-based games where every move costs (moves, battery, turns), idle / clicker and management games: CODE: none, and make the moves yourself in ACT."""
 
 
 class CtlState:

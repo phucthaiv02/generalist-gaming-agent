@@ -10,6 +10,13 @@ Conditions follow the published rules and the gateway's documented behaviour:
   score locally ("Local runs report no score": the score readers live only in Kaggle's scoring container), so it
   is normally None here and is reported as unavailable, never as 0.  As a rough proxy the summary also keeps the
   score the agent's coach read off the screen (``coach_score_readings``); only Submit gives the real score.
+
+Proxy score (``proxy_score``): the best number the coach read, normalised with the reference / floor that
+``games.json`` publishes for the game -- the same formula as the competition's, but fed by the coach's reading
+instead of the game's own state, so it is only an estimate (the coach may misread, or read another number).
+It is a MEASUREMENT for this script only: the agent never sees games.json, and the four sample games are a
+check that the general loop works, not a target to tune for (the hidden games are different).
+``repeats`` plays every game several times with different seeds, because one run per game is very noisy.
 """
 from __future__ import annotations
 
@@ -55,8 +62,9 @@ def _order(ids) -> list[str]:
     return sorted(ids, key=lambda g: hashlib.sha256(f"order:{g}".encode()).hexdigest())
 
 
-def _seed(gid: str) -> int:
-    return zlib.crc32(f"{SEED_SALT}:{gid}".encode()) & 0xFFFFFFFF
+def _seed(gid: str, rep: int = 0) -> int:
+    tag = f"{SEED_SALT}:{gid}" + (f":{rep}" if rep else "")
+    return zlib.crc32(tag.encode()) & 0xFFFFFFFF
 
 
 def _clamp(raw):
@@ -64,6 +72,56 @@ def _clamp(raw):
     if raw is None or (isinstance(raw, float) and math.isnan(raw)):
         return None
     return min(1.0, max(0.0, float(raw)))
+
+
+def _find_key(d: Any, key: str):
+    if isinstance(d, dict):
+        if key in d and not isinstance(d[key], (dict, list)):
+            return d[key]
+        for v in d.values():
+            got = _find_key(v, key)
+            if got is not None:
+                return got
+    elif isinstance(d, list):
+        for v in d:
+            got = _find_key(v, key)
+            if got is not None:
+                return got
+    return None
+
+
+def scoring_of(raw: dict, gid: str) -> dict | None:
+    """reference / floor / direction of a game from games.json (whatever nesting it uses), or None."""
+    entry = raw.get(gid) if isinstance(raw, dict) else None
+    if entry is None and isinstance(raw, dict):
+        for v in raw.values():
+            if isinstance(v, list):
+                entry = next((x for x in v if isinstance(x, dict) and x.get("id", x.get("game_id")) == gid), None)
+                if entry is not None:
+                    break
+    if entry is None:
+        return None
+    ref = _find_key(entry, "reference")
+    if not isinstance(ref, (int, float)):
+        return None
+    floor = max(float(_find_key(entry, k) or 0.0) for k in ("floor", "idle")) if any(
+        isinstance(_find_key(entry, k), (int, float)) for k in ("floor", "idle")) else 0.0
+    direction = str(_find_key(entry, "direction") or "maximize").lower()
+    return {"reference": float(ref), "floor": floor, "direction": direction, "metric": _find_key(entry, "metric")}
+
+
+def proxy_score(readings: list, scoring: dict | None) -> tuple[float | None, float | None]:
+    """(best value read, normalised estimate) from the coach's SCORE readings."""
+    from .strategy import score_value
+    vals = [v for v in (score_value(s) for _, s in readings or []) if v is not None]
+    if not vals:
+        return None, None
+    lower = bool(scoring) and scoring["direction"].startswith("min")
+    best = min(vals) if lower else max(vals)
+    if not scoring or scoring["reference"] == scoring["floor"]:
+        return best, None
+    norm = (best - scoring["floor"]) / (scoring["reference"] - scoring["floor"])
+    return best, round(min(1.0, max(0.0, norm)), 4)
 
 
 def _jsonable(params: Any) -> dict:
@@ -74,22 +132,27 @@ def _jsonable(params: Any) -> dict:
 
 
 def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | None = None,
-             out_path: str | Path = "/kaggle/working/local_eval.json") -> dict:
+             out_path: str | Path = "/kaggle/working/local_eval.json", repeats: int = 1) -> dict:
     root = find_root()
     Game, load_games = _import_gga(root)
     games = load_games()
+    try:
+        raw = json.loads((root / "games.json").read_text())
+    except Exception:  # noqa: BLE001
+        raw = {}
     ids = game_ids or _order(games)
-    print(f"[local-eval] {len(ids)} games from {root}: {ids}")
+    plan = [(gid, rep) for rep in range(max(1, int(repeats))) for gid in ids]
+    print(f"[local-eval] {len(ids)} games x {max(1, int(repeats))} from {root}: {ids}")
     results: list[dict] = []
-    for idx, gid in enumerate(ids):
+    for idx, (gid, rep) in enumerate(plan):
         spec = games[gid]
         mins = float(minutes) if minutes else float(getattr(spec, "minutes", 10.0))
         slice_s = mins * 60.0 + SLACK_S
         r: dict[str, Any] = {"game_id": gid, "title": getattr(spec, "title", None), "genre": getattr(spec, "genre", None),
-                             "minutes": mins, "seed": _seed(gid), "score": None, "steps": 0, "status": "error",
+                             "minutes": mins, "seed": _seed(gid, rep), "repeat": rep, "score": None, "steps": 0, "status": "error",
                              "action_errors": 0, "dropped": 0, "agent_exceptions": 0,
                              "decision_s_max": 0.0, "decision_s_sum": 0.0}
-        print(f"\n[local-eval] game {idx + 1}/{len(ids)}: {gid} ({r['title']}, {r['genre']}) {mins:.0f} min")
+        print(f"\n[local-eval] game {idx + 1}/{len(plan)}: {gid} ({r['title']}, {r['genre']}) {mins:.0f} min")
         os.environ["GGA_SEED"] = str(r["seed"])
         os.environ.pop("GGA_BASELINE_SEED", None)
         game = Game(gid)
@@ -158,22 +221,32 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
                 r["state"] = reading.get("state")
         r["normalized_score"] = _clamp(r["score"])
         mem = getattr(agent, "mem", None)   # the agent still holds this game's memory until its next step
-        if mem is not None and getattr(mem, "scores", None):
-            r["coach_score_readings"] = list(mem.scores[-8:])
+        readings = list(getattr(mem, "scores", None) or [])
+        if readings:
+            r["coach_score_readings"] = readings[-8:]
+        r["scoring"] = scoring_of(raw, gid)
+        r["proxy_best_value"], r["proxy_score"] = proxy_score(readings, r["scoring"])
+        gstats = getattr(agent, "gstats", None)
+        if isinstance(gstats, dict):
+            r["inputs_by_source"] = dict(gstats.get("inputs") or {})
+            r["decisions_by_mode"] = dict(gstats.get("modes") or {})
         r["wall_s"] = round(time.monotonic() - t0, 1)
         r["decision_s_mean"] = round(r["decision_s_sum"] / max(1, r["steps"]), 3)
         results.append(r)
         print(f"[local-eval][{gid}] status {r['status']} | steps {r['steps']} | refused {r['action_errors']} "
-              f"| score {_fmt(r['normalized_score'])} | coach read {r.get('coach_score_readings', [])[-3:]}")
+              f"| score {_fmt(r['normalized_score'])} | proxy {_fmt(r['proxy_score'])} (best read {r['proxy_best_value']})")
         _write(out_path, results)
     summary = _write(out_path, results)
-    print("\n[local-eval] per-game results (score n/a = the local harness reports none; see coach readings):")
+    print("\n[local-eval] per-game results (score n/a = the local harness reports none; proxy = coach reading "
+          "normalised with games.json, an estimate):")
     for r in results:
-        print(f"  {r['game_id']:<24} score {_fmt(r['normalized_score'])}  ({r['status']}, {r['steps']} steps, "
-              f"mean decision {r['decision_s_mean']}s, max {r['decision_s_max']:.2f}s) "
-              f"coach read: {r.get('coach_score_readings', [])[-2:]}")
+        print(f"  {r['game_id']:<24} #{r['repeat']} score {_fmt(r['normalized_score'])} proxy {_fmt(r['proxy_score'])} "
+              f"(best read {r['proxy_best_value']}; {r['status']}, {r['steps']} steps, "
+              f"mean decision {r['decision_s_mean']}s, max {r['decision_s_max']:.2f}s)")
     print(f"[local-eval] mean over games with a score: {_fmt(summary['mean_score'])} "
-          f"({summary['games_with_score']}/{len(results)})  -> {out_path}")
+          f"({summary['games_with_score']}/{len(results)})")
+    print(f"[local-eval] proxy mean (per game averaged over repeats, then over games): {_fmt(summary['proxy_mean'])} "
+          f"{summary['proxy_per_game']}  -> {out_path}")
     return summary
 
 
@@ -183,8 +256,17 @@ def _fmt(v) -> str:
 
 def _write(out_path, results: list[dict]) -> dict:
     scores = [r["normalized_score"] for r in results if r.get("normalized_score") is not None]
+    per: dict[str, list] = {}
+    for r in results:
+        if r.get("proxy_score") is not None:
+            per.setdefault(r["game_id"], []).append(r["proxy_score"])
+        elif r.get("scoring") is not None:
+            per.setdefault(r["game_id"], []).append(0.0)    # nothing read counts as no score
+    proxy = {g: round(sum(v) / len(v), 4) for g, v in per.items()}
     summary = {"mean_score": sum(scores) / len(scores) if scores else None,
                "games_with_score": len(scores),
+               "proxy_mean": round(sum(proxy.values()) / len(proxy), 4) if proxy else None,
+               "proxy_per_game": proxy,
                "note": "score None = the local gga harness reports no score; only Submit scores",
                "per_game_scores": {r["game_id"]: r.get("normalized_score") for r in results},
                "per_game_results": results}

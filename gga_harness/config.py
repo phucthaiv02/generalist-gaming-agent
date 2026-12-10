@@ -61,6 +61,13 @@ class HarnessConfig:
     # --- controller ---------------------------------------------------------------------------
     controller_enabled: bool = True
     ctl_max_s: float = 75.0
+    coach_live_budget: int = 0          # local coach: reasoning tokens while a controller plays (0 = the usual budget)
+    ctl_revert: bool = True             # a new controller that breaks within ctl_revert_s -> back to the best earlier one
+    ctl_revert_s: float = 15.0
+    # --- known screens (menus, game over, level complete): replay the input that left them --------
+    escape_enabled: bool = True
+    escape_wait_s: float = 0.6          # the screen must sit still this long before the replay
+    escape_still_eps: float = 0.01      # mean |diff| between decision points below which the screen is still
     ctl_slow_s: float = 0.12
 
     # --- start-of-game probe -------------------------------------------------------------------
@@ -96,6 +103,7 @@ class HarnessConfig:
                               max_tokens=1000, temperature=0.6, thinking=True, thinking_budget=2000,
                               timeout_s=150.0)
         c.coach_every_s = 15.0
+        c.coach_live_budget = 800       # run 1/4: ~10 s coach replies while a controller played were too slow to fix it
         c.trail_hold_ms = 1600
         return c
 
