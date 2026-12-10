@@ -60,7 +60,7 @@ LOCAL_EVAL = 'local'             # commit run only (never in the rerun):
                                  #           one Agent instance, scores from game.get_score() -> local_eval.json
                                  #  'smoke': each sample game for SMOKE_MINUTES in a separate gga.game process
                                  #  'none':  just start the model server
-MAKE_SUBMITTABLE = False         # commit run: also start GGAInferenceServer so the version gets the placeholder
+MAKE_SUBMITTABLE = True          # commit run: also start GGAInferenceServer so the version gets the placeholder
                                  # submission.parquet the Submit button needs (the rerun always serves)
 SMOKE_MINUTES = 3
 LOCAL_REPEATS = 2                # 'local': play each sample game this many times (different seeds; ~11 min each)
