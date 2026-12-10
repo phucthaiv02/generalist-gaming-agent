@@ -90,24 +90,63 @@ def _find_key(d: Any, key: str):
     return None
 
 
-def scoring_of(raw: dict, gid: str) -> dict | None:
-    """reference / floor / direction of a game from games.json (whatever nesting it uses), or None."""
-    entry = raw.get(gid) if isinstance(raw, dict) else None
-    if entry is None and isinstance(raw, dict):
+# Published references of the four sample games (games.json, read on Kaggle), used only when the file's
+# fields cannot be found under any of the names tried below. Measurement only: the agent never sees these.
+SAMPLE_REFERENCES = {
+    "asteroid_capitalist": {"reference": 5760.0, "floor": 0.0, "direction": "maximize", "metric": "dollars"},
+    "blarglike": {"reference": 902.0, "floor": 1.0, "direction": "maximize", "metric": "score"},
+    "cavebots": {"reference": 600.0, "floor": 0.0, "direction": "maximize", "metric": "survival_seconds"},
+    "off_line": {"reference": 781.0, "floor": 0.0, "direction": "maximize", "metric": "score"},
+}
+
+
+def _flat(d: Any, prefix: str = "") -> dict:
+    out: dict = {}
+    if isinstance(d, dict):
+        for k, v in d.items():
+            out.update(_flat(v, f"{prefix}{k}.".lower()))
+    elif not isinstance(d, list):
+        out[prefix[:-1]] = d
+    return out
+
+
+def _entry_of(raw: Any, gid: str):
+    if isinstance(raw, dict):
+        if isinstance(raw.get(gid), dict):
+            return raw[gid]
         for v in raw.values():
-            if isinstance(v, list):
-                entry = next((x for x in v if isinstance(x, dict) and x.get("id", x.get("game_id")) == gid), None)
-                if entry is not None:
-                    break
-    if entry is None:
-        return None
-    ref = _find_key(entry, "reference")
-    if not isinstance(ref, (int, float)):
-        return None
-    floor = max(float(_find_key(entry, k) or 0.0) for k in ("floor", "idle")) if any(
-        isinstance(_find_key(entry, k), (int, float)) for k in ("floor", "idle")) else 0.0
-    direction = str(_find_key(entry, "direction") or "maximize").lower()
-    return {"reference": float(ref), "floor": floor, "direction": direction, "metric": _find_key(entry, "metric")}
+            got = _entry_of(v, gid)
+            if got is not None:
+                return got
+    elif isinstance(raw, list):
+        for x in raw:
+            if isinstance(x, dict) and gid in (x.get("id"), x.get("game_id"), x.get("slug"), x.get("name")):
+                return x
+            got = _entry_of(x, gid)
+            if got is not None:
+                return got
+    return None
+
+
+def scoring_of(raw: Any, gid: str) -> dict | None:
+    """reference / floor / direction of a game from games.json, whatever names and nesting it uses."""
+    entry = _entry_of(raw, gid)
+    flat = _flat(entry) if entry is not None else {}
+    num = {k: float(v) for k, v in flat.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    leaf = lambda k: k.rsplit(".", 1)[-1]
+    ref = next((v for k, v in num.items() if "ref" in leaf(k) or "human" in leaf(k) or "target" in leaf(k)), None)
+    if ref is not None:
+        floors = [v for k, v in num.items() if any(w in leaf(k) for w in ("floor", "idle", "baseline", "random"))]
+        dirs = [str(v).lower() for k, v in flat.items() if any(w in leaf(k) for w in ("direction", "goal", "order"))]
+        lower = any(d.startswith("min") or "lower" in d for d in dirs) or any(
+            leaf(k) in ("higher_is_better", "maximize") and v is False for k, v in flat.items())
+        return {"reference": ref, "floor": max(floors) if floors else 0.0,
+                "direction": "minimize" if lower else "maximize",
+                "metric": next((v for k, v in flat.items() if leaf(k) in ("metric", "field", "key", "unit")), None),
+                "source": "games.json"}
+    if gid in SAMPLE_REFERENCES:
+        return dict(SAMPLE_REFERENCES[gid], source="built-in sample table")
+    return None
 
 
 def proxy_score(readings: list, scoring: dict | None) -> tuple[float | None, float | None]:
@@ -225,6 +264,9 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
         if readings:
             r["coach_score_readings"] = readings[-8:]
         r["scoring"] = scoring_of(raw, gid)
+        entry = _entry_of(raw, gid)
+        if entry is not None:
+            r["games_json_entry"] = json.dumps(entry, default=str)[:2000]    # to check the parse later
         r["proxy_best_value"], r["proxy_score"] = proxy_score(readings, r["scoring"])
         gstats = getattr(agent, "gstats", None)
         if isinstance(gstats, dict):

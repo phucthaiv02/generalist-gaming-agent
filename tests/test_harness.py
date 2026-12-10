@@ -239,6 +239,7 @@ def test_keyboard_turns_mode_and_controller_memory_carry_over():
     agent._apply_advice("MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    s.mem['n'] = s.mem.get('n', 0) + 1\n    return ''\n```", 5.0, True)
     agent.ctl.mem["seen"] = 7
     agent._apply_advice("MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```", 6.0, True)
+    agent._ctl_dequeue(40.0)                        # the new code waits for the first version's trial
     assert agent.ctl.mem.get("seen") == 7 and "ArrowLeft" in agent.ctl.src
 
 
@@ -253,6 +254,16 @@ def test_score_value_parsing():
 
 
 def test_known_screen_is_left_at_once():
+    _known_screen_case(overlay=False)
+
+
+def test_known_screen_drawn_over_the_same_background():
+    """Run 2: Off Line's title is text on the game's own background (mean change 0.03, under the scene
+    threshold); the changed-pixel share still marks it as a transition."""
+    _known_screen_case(overlay=True)
+
+
+def _known_screen_case(overlay: bool):
     """A title screen that comes back after every death: once an input has left it, the harness replays that
     input itself instead of waiting for a model (here there is no model at all)."""
     import io
@@ -282,8 +293,14 @@ def test_known_screen_is_left_at_once():
         def render(self):
             if self.started:
                 return super().render()
-            im = Image.new("RGB", (self.W, self.H), (230, 230, 240))   # a title screen unlike the game
-            ImageDraw.Draw(im).text((330, 280), "PRESS SPACE", fill=(0, 0, 0))
+            if overlay:                                               # big letters on the game background
+                im = Image.new("RGB", (self.W, self.H), (30, 30, 36))
+                d = ImageDraw.Draw(im)
+                for i in range(7):
+                    d.rectangle((90 + i * 90, 200, 150 + i * 90, 330), fill=(60, 140, 230))
+            else:
+                im = Image.new("RGB", (self.W, self.H), (230, 230, 240))   # a title screen unlike the game
+            ImageDraw.Draw(im).text((330, 380), "PRESS SPACE", fill=(0, 0, 0))
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=80)
             return buf.getvalue()
@@ -323,3 +340,20 @@ def test_controller_versions_revert_and_fallback():
     table = agent.ctl_lib.table(60.0)
     assert "v1:" in table and "best 30" in table and "v2 (running)" in table
     assert isinstance(ControllerLibrary().table(0.0), str)
+
+
+def test_new_controller_code_waits_for_the_running_trial():
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
+    agent = HarnessAgent(cfg)
+    a = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```"
+    b = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```"
+    agent._ctl_advice(a, 10.0)
+    agent._ctl_advice(b, 15.0)                 # v1 has played 5 s: b is queued
+    assert agent.ctl.version == 1 and agent.ctl_queued is not None
+    agent._ctl_dequeue(25.0)
+    assert agent.ctl.version == 1
+    agent._ctl_dequeue(31.0)                   # v1 has played 21 s: b starts
+    assert agent.ctl.version == 2 and agent.ctl_queued is None
+    agent._ctl_advice(a, 33.0)                 # a is v1 again, queued behind v2's trial
+    agent._ctl_advice("CODE: keep", 34.0)      # the coach's latest word wins
+    assert agent.ctl_queued is None and agent.ctl.version == 2

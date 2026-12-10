@@ -42,7 +42,7 @@ def score_value(text: str | None) -> float | None:
 # screens that the same input always leaves
 # ------------------------------------------------------------------------------------------------
 class EscapeMemory:
-    MATCH = 0.035        # mean |diff| (0..1) on the 96x54 grey thumbnail to count as the same screen
+    MATCH = 0.03         # share of thumbnail pixels allowed to differ for two screens to count as the same
     MAX_FAILS = 2
 
     def __init__(self, max_items: int = 24):
@@ -55,7 +55,7 @@ class EscapeMemory:
         for it in self.items:
             if it["sig"].shape != small.shape:
                 continue
-            d = float(np.abs(it["sig"] - small).mean())
+            d = float((np.abs(it["sig"] - small) > 0.08).mean())
             if d < bd:
                 best, bd = it, d
         return best

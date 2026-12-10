@@ -67,7 +67,13 @@ class HarnessConfig:
     # --- known screens (menus, game over, level complete): replay the input that left them --------
     escape_enabled: bool = True
     escape_wait_s: float = 0.6          # the screen must sit still this long before the replay
-    escape_still_eps: float = 0.01      # mean |diff| between decision points below which the screen is still
+    escape_still_frac: float = 0.003    # share of changed thumbnail pixels below which the screen is still
+    # a screen transition (for known screens): this share of the pixels changed, or ``trans_ratio`` times the
+    # usual share of the last ~10 s (busy games change a lot every step)
+    trans_frac: float = 0.10
+    trans_ratio: float = 4.0
+    trans_sure: float = 0.5
+    ctl_min_trial_s: float = 20.0       # new code for a controller that runs fine waits until it has played this long
     ctl_slow_s: float = 0.12
 
     # --- start-of-game probe -------------------------------------------------------------------

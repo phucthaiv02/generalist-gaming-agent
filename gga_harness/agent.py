@@ -149,6 +149,8 @@ class HarnessAgent:
         self.esc_pending = None       # (item, sent at) of a replay waiting for its verdict
         self.esc_last_t = -1e9
         self.ctl_lib = ControllerLibrary()
+        self.ctl_queued = None        # (src, fn, t): new code waiting for the running version's trial to end
+        self.frac_hist = deque(maxlen=50)
 
     # =========================================================================================
     # public interface
@@ -325,8 +327,15 @@ class HarnessAgent:
 
         self.crop.update(frame, W, H)
         scene = self.prev_small_before is not None and delta > self.cfg.big_change
+        frac = P.changed_frac(self.prev_small_before, small) if self.prev_small_before is not None else 0.0
+        usual = float(np.median(self.frac_hist)) if len(self.frac_hist) >= 5 else 0.0
+        trans = self.prev_small_before is not None and (
+            scene or frac >= self.cfg.trans_sure
+            or (frac >= self.cfg.trans_frac and frac >= self.cfg.trans_ratio * usual + 0.02))
+        self.frac_hist.append(frac)
         self._si.update(delta=round(delta, 4), motion=round(motion, 4), active=round(active, 4), scene=scene,
-                        refused=refused or None, screen=skey, crop=self.crop.box)
+                        frac=round(frac, 4), trans=trans or None, refused=refused or None, screen=skey,
+                        crop=self.crop.box)
         if scene:
             self.coach_fresh = False
             if self.run_entry is not None:
@@ -350,7 +359,7 @@ class HarnessAgent:
             self.ctl_view_now = None
 
         # --- known screens: learn which input leaves them, replay it when they come back --------
-        act = self._escape(el, small, delta, scene, W, H, skey)
+        act = self._escape(el, small, frac, trans, W, H, skey)
         if act is not None:
             return act
 
@@ -374,6 +383,7 @@ class HarnessAgent:
             self._start_coach(info, el, refused)
 
         # --- fast tier, in priority order ------------------------------------------------------
+        self._ctl_dequeue(el)
         if self.ctl is not None and self.ctl.on:
             act = self._ctl_step(el, delta, refused, W, H, skey)
             if act is not None:
@@ -436,13 +446,14 @@ class HarnessAgent:
     def _fresh_still(self, el) -> bool:
         """The screen is still the one that appeared with the last scene change, and has sat still."""
         return (self.entry_small is not None and self.prev_small is not None
-                and P.mean_change(self.entry_small, self.prev_small) < EscapeMemory.MATCH
+                and P.changed_frac(self.entry_small, self.prev_small) < 0.02
                 and el - self.quiet_t >= self.cfg.escape_wait_s)
 
-    def _escape(self, el, small, delta, scene, W, H, skey):
+    def _escape(self, el, small, frac, scene, W, H, skey):
+        """``scene`` here is a screen transition (changed_frac based), not only the big mean-change scene."""
         if not self.cfg.escape_enabled:
             return None
-        if delta >= self.cfg.escape_still_eps or self.prev_small_before is None:
+        if frac >= self.cfg.escape_still_frac or self.prev_small_before is None:
             self.quiet_t = el
         pend = self.esc_pending
         if pend is not None:
@@ -450,6 +461,12 @@ class HarnessAgent:
                 self.escapes.verdict(pend[0], True)
                 self.esc_pending = None
                 self.mem.event(el, f"known screen #{pend[0]['id']} left with {pend[0]['cmd'][:40]}")
+                c = self.ctl                 # the game is back: a controller stopped by the menu plays on
+                if c is not None and not c.on and c.stopped in ("frozen screen", "scene change"):
+                    c.on, c.renewed, c.errors, c.still = True, el, 0, 0
+                    self.ctl_lib.start(self.ctl_lib.get(getattr(c, "version", 0) or 0), el)
+                    self.glog.write("controller", el, action="resume", version=getattr(c, "version", None),
+                                    note="after known screen")
             elif el - pend[1] > ESCAPE_VERDICT_S + self.lat_est:
                 self.escapes.verdict(pend[0], False)
                 self.esc_pending = None
@@ -818,6 +835,7 @@ class HarnessAgent:
             return
         head = rest.strip().lower()
         if "def control" not in rest:
+            self.ctl_queued = None          # the coach's latest word replaces queued code
             rv = re.match(r"revert\s*(?:to\s*)?v?(\d+)", head)
             if rv:
                 v = self.ctl_lib.get(int(rv.group(1)))
@@ -851,7 +869,30 @@ class HarnessAgent:
             self.glog.write("controller", el, action="reject", reason=err, source=src)
             log.info("controller rejected at t=%.0fs: %s", el, err)
             return
+        c = self.ctl
+        if c is not None and c.on and self.cfg.ctl_min_trial_s > 0:
+            cur = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+            played = self.ctl_lib.seconds(cur, el) if cur is not None else 1e9
+            if played < self.cfg.ctl_min_trial_s:
+                # run 2: Off Line went through 26-29 versions of 5-30 s each, none judged on its play
+                self.ctl_queued = (src, fn, el)
+                self.ctl_note = (f"v{c.version} has played only {played:.0f} s; your new code starts when it has "
+                                 f"played {self.cfg.ctl_min_trial_s:.0f} s (or stops)")
+                self.glog.write("controller", el, action="queue", version_running=c.version, source=src)
+                return
         self._ctl_install(self.ctl_lib.add(src, el), el, "start", fn)
+
+    def _ctl_dequeue(self, el) -> None:
+        q = self.ctl_queued
+        if q is None:
+            return
+        c = self.ctl
+        if c is not None and c.on:
+            cur = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+            if cur is not None and self.ctl_lib.seconds(cur, el) < self.cfg.ctl_min_trial_s:
+                return
+        self.ctl_queued = None
+        self._ctl_install(self.ctl_lib.add(q[0], el), el, "start", q[1])
 
     def _ctl_install(self, v: dict, el: float, how: str, fn=None) -> bool:
         """Run controller version v (new, reverted to, or fallen back on); s.mem carries over."""

@@ -24,6 +24,15 @@ def screen_key(small: np.ndarray) -> str:
     return hashlib.md5(q.tobytes()).hexdigest()[:12]
 
 
+def changed_frac(a: np.ndarray | None, b: np.ndarray | None, thr: float = 0.08) -> float:
+    """Share of thumbnail pixels that changed by more than ``thr`` (0..1). Unlike the mean change, a menu or
+    game-over text drawn over the same background scores high here (run 2: Off Line's title screen changed the
+    mean by 0.03 but 14% of the pixels; Cavebots' defeat screen 0.18 vs 90%)."""
+    if a is None or b is None or a.shape != b.shape:
+        return 1.0
+    return float((np.abs(a - b) > thr).mean())
+
+
 def mean_change(a: np.ndarray | None, b: np.ndarray | None) -> float:
     if a is None or b is None or a.shape != b.shape:
         return 1.0
