@@ -64,6 +64,7 @@ CFG = dict(
     MAMBA_RADIX="extra_buffer",
     GDN_MTP_CACHE_MODE="none",
     SPEC_STEPS=3,
+    PRECACHE_DRAFT=True,
 )
 TOKEN_MAP_SHA = "becfa41d394b86c26c632bea8f3c6ea64bbb76d7b238d8673c06afae21269f25"
 TOKENIZER_SHA = "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
@@ -431,9 +432,11 @@ class FlashNextServer:
         if healthy():
             log("server already running")
             return self
-        # warm the page cache with the weights while the server is being installed / extracted
-        threading.Thread(target=precache, args=(str(inp["model"]),) + ((str(inp["draft"]),) if inp["draft"] else ()),
-                         daemon=True).start()
+        # Do NOT pre-read the 185 GB checkpoint folder: on Kaggle it competed with SGLang's own in-order shard
+        # prefetch for the input mount's bandwidth (shards went from ~20 s to ~85 s each while it ran, and the
+        # folder does not fit the page cache anyway). Only the small drafter is warmed.
+        if inp["draft"] and CFG.get("PRECACHE_DRAFT", True):
+            threading.Thread(target=precache, args=(str(inp["draft"]),), daemon=True).start()
         self.args, self.env = prepare(inp["model"], inp["draft"], inp["wheelhouse"])
         self._launch()
         threading.Thread(target=self._watchdog, daemon=True).start()
