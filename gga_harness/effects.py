@@ -135,6 +135,7 @@ class EffectLearner:
         self.last_input_t = -1e9
         self.quiet_since = 0.0
         self.table: dict = {}                         # (ctx, verb) -> stats
+        self.camera_v = (0.0, 0.0)                    # whole-scene shift on screen, 0-999 grid units / s
         self.log: list = []
 
     # -------------------------------------------------------------------------------------------
@@ -146,6 +147,10 @@ class EffectLearner:
         if self.prev is not None and self.prev.shape == g.shape:
             frac = float((np.abs(g - self.prev) > DIFF).mean())
             dt = max(1e-3, t - self.prev_t)
+            cdx, cdy, cresp = _shift(self.prev, g)
+            H, W = g.shape
+            v = (cdx * 1000 / W / dt, cdy * 1000 / H / dt) if (cresp > 0.25 and frac >= 0.02) else (0.0, 0.0)
+            self.camera_v = tuple(0.5 * a + 0.5 * c for a, c in zip(self.camera_v, v))
             if frac > 0.003:
                 self.quiet_since = t
             if not held and t - self.last_input_t > WINDOW_S + 0.4 and frac < 0.5:

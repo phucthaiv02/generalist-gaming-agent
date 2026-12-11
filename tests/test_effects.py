@@ -122,3 +122,30 @@ def test_click_near_unrelated_motion_is_not_at_click():
         L.observe(frame(boxes=[(98, 4 * i, 8, 8, 210)]), t)
     e = L.summary()["live"]["click"]
     assert e["effect"] != "at_click", L.log[-1]
+
+
+def test_motion_text_says_which_way_things_move():
+    """Off Line's lesson: the coach must be told that the orange squares fall DOWN (it dodged vertically)."""
+    from gga_harness.perception import Tracker
+    tr = Tracker()
+    for i in range(8):
+        v = np.full((100, 160, 3), (222, 184, 135), np.int16)        # sand background
+        for x0 in (40, 70, 100):
+            y0 = 5 + 4 * i
+            v[y0:y0 + 6, x0:x0 + 6] = (255, 140, 0)                  # orange squares falling
+        v[80:88, 76:84] = (30, 144, 255)                              # the blue player, still
+        tr.update(v, 0.2 * i)
+    txt = tr.motion_text((0.0, 0.0))
+    line = [l for l in txt.splitlines() if "rgb(255,140,0)" in l]
+    assert line and "down" in line[0] and "all the same way" in line[0], txt
+    assert "camera/scene: still" in txt
+
+
+def test_camera_velocity_from_a_scrolling_scene():
+    L = EffectLearner()
+    t = 0.0
+    for i in range(8):
+        L.observe(frame(bg=TEXTURE[:, 4 * i:4 * i + W]), t)          # the scene slides left 4 px per step
+        t += 0.2
+    vx, vy = L.camera_v
+    assert vx < -40 and abs(vy) < 20, L.camera_v

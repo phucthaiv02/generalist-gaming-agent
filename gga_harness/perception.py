@@ -477,6 +477,49 @@ class Tracker:
                 return tr.get("v")
         return None
 
+    def motion_text(self, camera_v=None, limit: int = 6) -> str:
+        """Which way things move: tracks grouped by colour and size, median velocity on the 0-999 grid per
+        second, on screen and relative to the scene when the camera moves (camera_v = screen shift of the
+        scene per second)."""
+        cvx, cvy = camera_v or (0.0, 0.0)
+        cam = (cvx * cvx + cvy * cvy) ** 0.5
+        groups: dict = {}
+        for tr in self.tracks:
+            b, v = tr["blob"], tr.get("v")
+            if tr["seen"] != self.t or v is None or b.static:
+                continue
+            size = max(b.w, b.h)
+            key = (tuple(int(c) >> 6 for c in b.rgb), 0 if size < 25 else 1 if size < 70 else 2)
+            groups.setdefault(key, []).append((v, b))
+        if not groups and cam < 20:
+            return ""
+
+        def way(vx, vy):
+            sp = (vx * vx + vy * vy) ** 0.5
+            if sp < 15:
+                return "still"
+            dirs = []
+            if abs(vy) >= 0.4 * sp:
+                dirs.append("down" if vy > 0 else "up")
+            if abs(vx) >= 0.4 * sp:
+                dirs.append("right" if vx > 0 else "left")
+            return f"{'-'.join(dirs)} ~{sp:.0f}/s"
+
+        lines = []
+        for key, items in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:limit]:
+            vs = np.array([v for v, _ in items], dtype=np.float32)
+            mx, my = float(np.median(vs[:, 0])), float(np.median(vs[:, 1]))
+            spread = float(np.median(np.hypot(vs[:, 0] - mx, vs[:, 1] - my)))
+            b = items[0][1]
+            same = " (all the same way)" if len(items) >= 2 and spread < 0.3 * max(30.0, (mx * mx + my * my) ** 0.5) else ""
+            rel = ""
+            if cam >= 20:
+                rel = f"; relative to the scene: {way(mx - cvx, my - cvy)}"
+            lines.append(f"  rgb({b.r},{b.g},{b.b}) ~{int(b.w)}x{int(b.h)} ({len(items)} seen): "
+                         f"on screen {way(mx, my)}{same}{rel}")
+        head = (f"  camera/scene: shifting {way(cvx, cvy)} on screen" if cam >= 20 else "  camera/scene: still")
+        return "MOTION (how things move now; 0-999 grid units per second):\n" + head + ("\n" + "\n".join(lines) if lines else "")
+
     def describe(self) -> str:
         b = self.me()
         if b is not None:

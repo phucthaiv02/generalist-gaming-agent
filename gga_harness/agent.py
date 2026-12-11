@@ -1010,7 +1010,8 @@ class HarnessAgent:
             if self.tracker.view is not None:
                 parts.append("COLOURS now (approximate rgb, share of the game area, largest blobs as x,y wxh on the "
                              "0-999 grid; static = unchanged for 5 s):\n"
-                             + P.palette_text(self.tracker.view, self.tracker.prev, tracker=self.tracker))
+                             + P.palette_text(self.tracker.view, self.tracker.prev, tracker=self.tracker)
+                             + ("\n" + mt if (mt := self.tracker.motion_text(self.effects.camera_v)) else ""))
         except Exception as e:  # noqa: BLE001
             log.warning("palette error: %r", e)
         if self.ctl is not None:
