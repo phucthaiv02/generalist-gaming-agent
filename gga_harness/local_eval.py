@@ -151,7 +151,13 @@ def scoring_of(raw: Any, gid: str) -> dict | None:
 
 def proxy_score(readings: list, scoring: dict | None) -> tuple[float | None, float | None]:
     """(best value read, normalised estimate) from the coach's SCORE readings."""
-    from .strategy import score_value
+    try:
+        from .strategy import score_value
+    except ImportError:                     # an older harness without strategy.py
+        import re
+        def score_value(text):
+            m = re.search(r"\d[\d,]*(?:\.\d+)?", str(text or ""))
+            return float(m.group(0).replace(",", "")) if m and not str(text).strip().startswith("?") else None
     vals = [v for v in (score_value(s) for _, s in readings or []) if v is not None]
     if not vals:
         return None, None
@@ -175,6 +181,14 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
     root = find_root()
     Game, load_games = _import_gga(root)
     games = load_games()
+    meters: dict = {}
+    if os.environ.get("GGA_EVAL_READERS", "1") != "0":
+        try:
+            from .eval_readers import PIXEL_METERS, install
+            install(root)
+            meters = PIXEL_METERS
+        except Exception as exc:  # noqa: BLE001
+            print(f"[local-eval] score readers not installed: {exc!r}")
     try:
         raw = json.loads((root / "games.json").read_text())
     except Exception:  # noqa: BLE001
@@ -195,6 +209,7 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
         os.environ["GGA_SEED"] = str(r["seed"])
         os.environ.pop("GGA_BASELINE_SEED", None)
         game = Game(gid)
+        meter = meters[gid]() if gid in meters else None
         t0 = time.monotonic()
         try:
             game.initialize({"minutes": mins, "wall_s": slice_s})
@@ -211,6 +226,13 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
                     raise
                 if game.is_terminal():
                     break
+                if meter is not None:
+                    try:
+                        from .compat import jpeg_bytes, obs_get
+                        meter.update(jpeg_bytes(obs_get(obs, "image", None)), float(obs_get(obs, "elapsed_s", 0.0) or 0.0))
+                    except Exception as exc:  # noqa: BLE001
+                        if r["steps"] < 3:
+                            print(f"[local-eval][{gid}] meter error: {exc!r}")
                 d0 = time.monotonic()
                 try:
                     action = agent.step(obs, tools)
@@ -258,7 +280,20 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
             reading = getattr(game, "reading", None)
             if isinstance(reading, dict):
                 r["state"] = reading.get("state")
+                r["reader_value"] = reading.get("value")
+                r["reader_best"] = reading.get("best_value")
         r["normalized_score"] = _clamp(r["score"])
+        r["true_source"] = None
+        if r["normalized_score"] is not None:
+            r["true_score"], r["true_source"] = r["normalized_score"], "gga reader"
+            r["true_value"] = r.get("reader_best", r.get("reader_value"))
+        elif meter is not None:
+            from .eval_readers import normalize
+            r["true_value"] = meter.value()
+            r["true_score"] = normalize(r["true_value"], scoring_of(raw, gid))
+            r["true_source"], r["meter"] = "pixel meter", meter.details()
+        else:
+            r["true_value"] = r["true_score"] = None
         mem = getattr(agent, "mem", None)   # the agent still holds this game's memory until its next step
         readings = list(getattr(mem, "scores", None) or [])
         if readings:
@@ -276,17 +311,21 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
         r["decision_s_mean"] = round(r["decision_s_sum"] / max(1, r["steps"]), 3)
         results.append(r)
         print(f"[local-eval][{gid}] status {r['status']} | steps {r['steps']} | refused {r['action_errors']} "
-              f"| score {_fmt(r['normalized_score'])} | proxy {_fmt(r['proxy_score'])} (best read {r['proxy_best_value']})")
+              f"| TRUE {_fmt(r['true_score'])} (value {r['true_value']}, {r['true_source']}) "
+              f"| proxy {_fmt(r['proxy_score'])} (best read {r['proxy_best_value']})")
         _write(out_path, results)
     summary = _write(out_path, results)
     print("\n[local-eval] per-game results (score n/a = the local harness reports none; proxy = coach reading "
           "normalised with games.json, an estimate):")
     for r in results:
-        print(f"  {r['game_id']:<24} #{r['repeat']} score {_fmt(r['normalized_score'])} proxy {_fmt(r['proxy_score'])} "
+        print(f"  {r['game_id']:<24} #{r['repeat']} TRUE {_fmt(r['true_score'])} (value {r['true_value']}) "
+              f"proxy {_fmt(r['proxy_score'])} "
               f"(best read {r['proxy_best_value']}; {r['status']}, {r['steps']} steps, "
               f"mean decision {r['decision_s_mean']}s, max {r['decision_s_max']:.2f}s)")
     print(f"[local-eval] mean over games with a score: {_fmt(summary['mean_score'])} "
           f"({summary['games_with_score']}/{len(results)})")
+    print(f"[local-eval] TRUE mean (per game averaged over repeats, then over games with a reader): "
+          f"{_fmt(summary['true_mean'])} {summary['true_per_game']}")
     print(f"[local-eval] proxy mean (per game averaged over repeats, then over games): {_fmt(summary['proxy_mean'])} "
           f"{summary['proxy_per_game']}  -> {out_path}")
     return summary
@@ -305,8 +344,16 @@ def _write(out_path, results: list[dict]) -> dict:
         elif r.get("scoring") is not None:
             per.setdefault(r["game_id"], []).append(0.0)    # nothing read counts as no score
     proxy = {g: round(sum(v) / len(v), 4) for g, v in per.items()}
+    tper: dict[str, list] = {}
+    for r in results:
+        if r.get("true_score") is not None:
+            tper.setdefault(r["game_id"], []).append(r["true_score"])
+    true = {g: round(sum(v) / len(v), 4) for g, v in tper.items()}
     summary = {"mean_score": sum(scores) / len(scores) if scores else None,
                "games_with_score": len(scores),
+               "true_mean": round(sum(true.values()) / len(true), 4) if true else None,
+               "true_per_game": true,
+               "true_runs": {g: v for g, v in tper.items()},
                "proxy_mean": round(sum(proxy.values()) / len(proxy), 4) if proxy else None,
                "proxy_per_game": proxy,
                "note": "score None = the local gga harness reports no score; only Submit scores",
