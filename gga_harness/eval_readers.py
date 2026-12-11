@@ -61,10 +61,33 @@ JS_READERS: dict[str, tuple] = {   # game id -> (path, reader body[, ((anchor, r
 }
 
 
+def _stub_pause_module() -> None:
+    """gga/browser.py imports ``gga.readers.pause`` (the organisers' in-game pause policy) for any game that
+    has a reader, and the public dataset does not ship it (Kaggle run 8: ModuleNotFoundError, the game did
+    not start). The stub keeps the reader as it is and adds no pause script, so an agent that pauses a game
+    here is not stopped the way the official run may stop it -- a small difference, noted in the results."""
+    import sys
+    import types
+    name = "gga.readers.pause"
+    try:
+        __import__(name)
+        return
+    except ImportError:
+        pass
+    mod = types.ModuleType(name)
+    mod.without_pause = lambda reader: reader
+    mod.pause_input_script = lambda game_id: None
+    mod.__doc__ = "stub installed by gga_harness.eval_readers (the real module is not public)"
+    sys.modules[name] = mod
+    import gga.readers as pkg
+    pkg.pause = mod
+
+
 def install(root: Path) -> list[str]:
     """Register our readers in gga.readers.READERS (game.py looks them up when a Game is created)."""
     from gga import readers as gga_readers
     from gga.state import Hook, Reader, reader_js
+    _stub_pause_module()
     done = []
     for gid, spec in JS_READERS.items():
         rel, body = spec[0], spec[1]
