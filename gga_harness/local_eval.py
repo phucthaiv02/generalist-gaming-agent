@@ -456,11 +456,14 @@ def check_controls(seconds: float = 45.0, game_ids: list[str] | None = None) -> 
                 t = float(obs_get(obs, "elapsed_s", step * 0.2) or step * 0.2)
                 if plan is None:
                     keys = [p for p in HarnessAgent._probe_plan(info) if not p.startswith("click")]
-                    plan = (["click 500 500", "click 500 370", "click 500 780"] + keys
-                            + ["move 300 300", "move 700 650", "click 300 600", "rclick 650 400"])
+                    clicks = [f"click 500 {y}" for y in (500, 370, 620, 680, 780)]   # buttons sit at many heights
+                    plan = clicks + keys + ["move 300 300", "move 700 650", "click 300 600", "rclick 650 400"]
+                    first_key = len(clicks)
                 img = jpeg_bytes(obs_get(obs, "image", None))
                 if img:
-                    learner.observe(P.effect_view(Image.open(BytesIO(img)).convert("RGB")), t)
+                    for r in learner.observe(P.effect_view(Image.open(BytesIO(img)).convert("RGB")), t):
+                        if r.get("kind") == "screen":
+                            i = first_key          # a new screen (game started, game over): probe the keys again there
                 if t >= nxt:
                     text = plan[i % len(plan)]
                     i += 1

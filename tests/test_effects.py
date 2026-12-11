@@ -91,3 +91,34 @@ def test_small_scroll_under_a_fixed_marker_is_the_camera():
     run(L, still, "tap ArrowRight", after)
     e = L.summary()["still"]["key:ArrowRight"]
     assert e["effect"] == "camera" and e["dx"] < 0, L.log[-1]
+
+
+def test_drift_is_not_the_key():
+    """A menu where an asteroid drifts left on its own: pressing a key that does nothing must not be read as
+    'moves an object' (Kaggle run 13: every key 'moved' the drifting asteroid by the same amount)."""
+    L = EffectLearner()
+    t = 0.0
+    for i in range(12):
+        L.observe(frame(boxes=[(140 - 3 * i, 40, 10, 10, 200)]), t)
+        t += 0.2
+    L.on_input(t, "tap ArrowUp", parse_program("tap ArrowUp"))
+    for i in range(12, 18):
+        t += 0.2
+        L.observe(frame(boxes=[(140 - 3 * i, 40, 10, 10, 200)]), t)
+    e = L.summary()["live"]["key:ArrowUp"]
+    assert e["effect"] == "none", L.log[-1]
+
+
+def test_click_near_unrelated_motion_is_not_at_click():
+    """Things fall past the click point on their own: the click is not credited with that change."""
+    L = EffectLearner()
+    t = 0.0
+    for i in range(12):
+        L.observe(frame(boxes=[(98, 4 * i, 8, 8, 210)]), t)
+        t += 0.2
+    L.on_input(t, "click 640 620", parse_program("click 640 620"))
+    for i in range(12, 18):
+        t += 0.2
+        L.observe(frame(boxes=[(98, 4 * i, 8, 8, 210)]), t)
+    e = L.summary()["live"]["click"]
+    assert e["effect"] != "at_click", L.log[-1]

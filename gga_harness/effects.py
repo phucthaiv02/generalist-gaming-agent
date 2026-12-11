@@ -187,8 +187,9 @@ class EffectLearner:
             pdx, pdy, presp = _shift(self.prev2, self.prev)
             pre = {"frac_rate": float((np.abs(self.prev - self.prev2) > DIFF).mean()) / pdt,
                    "v": (pdx / pdt, pdy / pdt) if presp > 0.15 else (0.0, 0.0)}
+        prepair = (self.prev2, self.prev, self.prev_t - self.prev2_t) if pre is not None else None
         self.pending.append({"t": t, "cmd": cmd, "verbs": verbs, "xy": point_of(ops), "before": self.prev,
-                             "ctx": ctx, "frames": [], "pre": pre})
+                             "ctx": ctx, "frames": [], "pre": pre, "prepair": prepair})
 
     # -------------------------------------------------------------------------------------------
     def _judge(self, ev: dict):
@@ -224,8 +225,9 @@ class EffectLearner:
                 if changed.sum() >= 0.02 * H * W and best < 0.4 * changed.sum():
                     kind = "camera"
                     info = {"dx": round(dx * 1000 / W, 1), "dy": round(dy * 1000 / H, 1)}
-            if kind == "none" and frac >= 0.5 and frac > 3 * nat:
-                kind = "screen"
+            pre_rate = (ev.get("pre") or {}).get("frac_rate", 0.0)
+            if kind == "none" and frac >= 0.1 and frac > 4 * nat + 0.02 and frac > 4 * pre_rate * min(dt, 0.4) + 0.02:
+                kind = "screen"           # most of what is on screen changed at once (menu -> game, a new level)
             if kind == "none" and frac > max(0.0015, 1.5 * nat):
                 regs = _regions(diff, min_px=max(3, int(0.0004 * H * W)))
                 xy = ev["xy"]
@@ -248,6 +250,26 @@ class EffectLearner:
                         kind = "local"
                         info = {"x": cx, "y": cy, "w": int((r["x1"] - r["x0"]) * 1000 / W),
                                 "h": int((r["y1"] - r["y0"]) * 1000 / H)}
+        pp = ev.get("prepair")
+        if pp is not None and kind == "object":
+            # the same patch was already moving the same way before the input: the game moved it, not the key
+            a0, a1, pdt = pp
+            mv0 = _moved(a0, a1, [{"x0": int(info["x"] * W / 1000 - 4), "y0": int(info["y"] * H / 1000 - 4),
+                                   "x1": int(info["x"] * W / 1000 + 4), "y1": int(info["y"] * H / 1000 + 4)}])
+            if mv0 is not None and pdt > 0:
+                ex, ey = mv0[2] * dt / pdt * 1000 / W, mv0[3] * dt / pdt * 1000 / H
+                m = (info["dx"] ** 2 + info["dy"] ** 2) ** 0.5
+                if m > 0 and ((info["dx"] - ex) ** 2 + (info["dy"] - ey) ** 2) ** 0.5 < 0.45 * m:
+                    kind, info = "none", {"continued": "object"}
+        if pp is not None and kind in ("at_click", "mouse"):
+            a0, a1, pdt = pp
+            cx, cy = int(info["x"] * W / 1000), int(info["y"] * H / 1000)
+            rx, ry = max(3, int(0.06 * W)), max(3, int(0.06 * H))
+            sl = (slice(max(0, cy - ry), cy + ry + 1), slice(max(0, cx - rx), cx + rx + 1))
+            now = float(diff[sl].mean())
+            before_rate = float((np.abs(a1 - a0) > DIFF)[sl].mean()) / max(pdt, 1e-3)
+            if now <= 0 or before_rate * min(dt, 0.4) > 0.5 * now:
+                kind, info = "none", {"continued": "near the pointer"}
         pre = ev.get("pre")
         if pre is not None and kind != "none":
             # what was already happening just before the input (an earlier hold, a scroll in progress)
@@ -291,6 +313,15 @@ class EffectLearner:
             if st["at"]:
                 e["at"] = (int(np.median([a[0] for a in st["at"]])), int(np.median([a[1] for a in st["at"]])))
             out.setdefault(ctx, {})[verb] = e
+        for ctx, rows in out.items():
+            moved = {v: e for v, e in rows.items() if e["effect"] == "object" and "dx" in e and v.startswith("key:")}
+            if len(moved) >= 3:
+                ds = np.array([[e["dx"], e["dy"]] for e in moved.values()])
+                med = np.median(ds, axis=0)
+                spread = np.linalg.norm(ds - med, axis=1)
+                if np.all(spread < 0.3 * max(1.0, float(np.linalg.norm(med)))):
+                    for v in moved:            # different keys, same motion: something the game moves on its own
+                        rows[v] = dict(rows[v], effect="none", note="same motion for every key (game's own drift)")
         return out
 
     def describe(self, limit: int = 14) -> str:
