@@ -357,3 +357,21 @@ def test_new_controller_code_waits_for_the_running_trial():
     agent._ctl_advice(a, 33.0)                 # a is v1 again, queued behind v2's trial
     agent._ctl_advice("CODE: keep", 34.0)      # the coach's latest word wins
     assert agent.ctl_queued is None and agent.ctl.version == 2
+
+
+def test_restart_is_never_learned_as_a_screen_escape():
+    """Run 3: Blarglike's R restarted the level, which looked like 'leaving' a screen; replaying it threw runs away."""
+    import numpy as np
+    agent = HarnessAgent(HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none"))
+    agent.restart_keys = {"r"}
+    assert agent._has_restart(parse_program("tap r; wait 1500"))
+    assert agent._has_restart(parse_program("hold R 100"))
+    assert not agent._has_restart(parse_program("tap Space; click 500 500"))
+    sig = np.zeros((54, 96), dtype=np.float32)
+    agent.entry_small, agent.quiet_t = sig, 0.0
+    agent.run_entry = {"src": "actor", "cmd": "tap r; wait 1500", "t": 9.8, "_esc": sig}
+    agent._escape(10.0, np.ones_like(sig), 1.0, True, 1600, 1000, "k")
+    assert agent.escapes.items == []
+    agent.run_entry = {"src": "actor", "cmd": "tap Space", "t": 19.8, "_esc": sig}
+    agent._escape(20.0, np.ones_like(sig), 1.0, True, 1600, 1000, "k")
+    assert [it["cmd"] for it in agent.escapes.items] == ["tap Space"]

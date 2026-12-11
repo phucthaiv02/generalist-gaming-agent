@@ -44,3 +44,21 @@ not menu time.
 (and floor, idle or baseline for the floor). If that fails, it falls back to a built-in table of the four sample
 games, used only for measurement. The raw games.json entry is saved in `local_eval.json` so the parse can be
 checked.
+
+# Run 3 (Kaggle Version 7, code abfa065)
+
+Leaderboard: A (code 6413268) 0.198, B (fabc576) 0.170; C (abfa065) submitted.
+
+* **Known screens now work where they should.** Off Line: "Space" learned on the title screen and replayed 17–31 times,
+  every replay left the screen; the run's best reached 86 (the game's own high score is 63).
+  Cavebots: "click PLAY/OK" learned (defeat → menu → battle).
+* **They hurt Blarglike.** R (restart) puts the turn-based dungeon on a dark screen, so every R the actor pressed
+  "left" a screen and was learned; 16 replays restarted runs. Fix: an input containing a key the brief names as
+  restart is never learned as a way out of a screen.
+* **The proxy score is unreliable.** In Cavebots the coach read "~58 s" and "224 s", but the battles lasted
+  from about 16 s to 462 s and from 7 s to 458 s (about 446 s and 451 s, so about 0.74–0.75), judging by when
+  the battle and defeat screens appear. The coach misread a counter that only updates at the end of a battle.
+  Off Line readings mix "current run", "best" and "game high score". The drop of C against B in the local
+  numbers is mostly this measurement error; only the leaderboard is a real score.
+* **Controllers are still replaced every ~20 s** (19–24 versions per game): the trial queue just makes each
+  version last exactly 20 s.

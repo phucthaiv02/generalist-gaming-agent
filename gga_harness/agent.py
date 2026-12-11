@@ -477,6 +477,11 @@ class HarnessAgent:
             if (scene and e is not None and e.get("_esc") is not None and e["src"] != "escape"
                     and el - e["t"] <= ESCAPE_LEARN_S + self.lat_est):
                 ops = parse_program(e["cmd"])
+                if ops and self._has_restart(ops):
+                    # run 3: Blarglike's R (restart) "left" every screen it was pressed on; replayed, it threw
+                    # the run away 16 times. A restart is never remembered as the way out of a screen.
+                    self.glog.write("escape", el, action="skip_restart", cmd=e["cmd"], src=e["src"])
+                    ops = None
                 if ops:
                     it = self.escapes.learn(e["_esc"], ops, e["cmd"], el)
                     self.glog.write("escape", el, action="learn", id=it["id"], cmd=e["cmd"], src=e["src"],
@@ -500,6 +505,13 @@ class HarnessAgent:
     # =========================================================================================
     # sending inputs
     # =========================================================================================
+    def _has_restart(self, ops) -> bool:
+        for o in ops:
+            keys = [o["key"]] if o["op"] == "tap" else (o.get("keys") or []) if o["op"] == "hold" else []
+            if any(str(k).lower() in (self.restart_keys or ()) for k in keys):
+                return True
+        return False
+
     def _guard_restart(self, ops, el, src):
         """Restarting throws the run's progress away: a key the brief names as restart is let through from the
         controller / actor at most once per RESTART_EVERY_S (run 1: a controller pressed R ~550 times)."""
