@@ -65,15 +65,18 @@ Leaderboard: A (code 6413268) 0.198, B (fabc576) 0.170; C (abfa065) submitted.
 
 # True scores (score readers, Kaggle Versions 10-12; 4 sample games × 2 plays)
 
-| game | A 6413268 | B fabc576 | C abfa065 |
-|---|---|---|---|
-| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 |
-| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 |
-| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 |
-| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 |
-| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 |
-| **mean** | **0.308** | **0.282** | **0.252** |
-| leaderboard | 0.198 | 0.170 | 0.200 |
+| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf |
+|---|---|---|---|---|
+| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 |
+| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 |
+| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 |
+| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 |
+| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 |
+| **mean** | **0.308** | **0.282** | **0.252** | **0.257** |
+| leaderboard | 0.198 | 0.170 | 0.200 | (submitted) |
+
+D (control-effect learner) ran with the first learner, whose control table had false "object" rows from
+background drift (fixed in 332f3d9); its coach saw some wrong control information.
 
 On the 4 sample games A ≥ B ≥ C, but the two plays of one version differ by 0.02–0.08, as much as the versions
 differ; the leaderboard (32 games, one play) does not follow the same order (C 0.200 ≥ A 0.198 > B 0.170).
