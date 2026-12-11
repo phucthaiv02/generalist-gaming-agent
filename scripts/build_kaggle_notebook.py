@@ -117,6 +117,17 @@ WAIT = """
 import json
 # The 15-minute limit only binds the rerun (the server must listen by then; the agent plays generic probes until
 # the model answers). A commit run that evaluates locally can wait for the model instead.
+if not RERUN and LOCAL_EVAL == 'local' and not SERVER_ERROR:
+    # while the model loads: check that the (measurement-only) score readers see each sample game
+    chromium.wait()
+    os.environ['GGA_HEADLESS'] = '1'
+    try:
+        from gga_harness.local_eval import check_readers
+        READER_CHECK = check_readers(seconds=40)
+        (WORK / 'reader_check.json').write_text(json.dumps(READER_CHECK, indent=1, default=str))
+    except Exception as e:
+        print('reader check failed:', repr(e)[:300])
+
 wait_s = SERVE_DEADLINE_S if (RERUN or LOCAL_EVAL == 'none') else LOCAL_WAIT_S
 ok = SERVER.wait(NOTEBOOK_START + wait_s) if not SERVER_ERROR else False
 print(f'model ready={ok} at {time.time() - NOTEBOOK_START:.0f}s; errors={SERVER_ERROR}')

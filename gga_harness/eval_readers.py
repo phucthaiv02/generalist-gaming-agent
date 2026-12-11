@@ -27,7 +27,7 @@ from typing import Any
 # JavaScript readers: game id -> (path under assets/, reader body). The body runs as a function
 # returning {state, value}; states: loading, menu, setup, playing, terminal.
 # ------------------------------------------------------------------------------------------------
-JS_READERS: dict[str, tuple[str, str]] = {
+JS_READERS: dict[str, tuple] = {   # game id -> (path, reader body[, ((anchor, replacement), ...)])
     # script.js: global `var score` counts ticks on the line; the game shows Math.floor(score / 10)
     # (games.json reference 781 is in those shown units). g.state is play while a run is on, end after
     # dying (the start screen comes back), undefined before the first Space.
@@ -38,6 +38,26 @@ JS_READERS: dict[str, tuple[str, str]] = {
         "var st = g.state === play ? 'playing' : (g.state === end ? 'terminal' : 'menu');"
         "return {state:st, value:Math.floor(score / 10)};",
     ),
+    # app.js (Phaser, webpack): the dollars are `x.score` of a module-scoped store `var x={score:0};`
+    # (HUD: "$ " + mt(x.score); SCOREAWARDED adds the bounty). x.world is set while a game is on and
+    # cleared on GAME.ENDED (the menu comes back). The anchor hands the store to the reader.
+    "asteroid_capitalist": (
+        "Action/asteroid-capitalist/web_build/dist/app.js",
+        "var x = globalThis.__ggaAsteroidStore;"
+        "if (!x) return {state:'loading', value:0};"
+        "return {state: x.world ? 'playing' : 'menu', value: Number(x.score) || 0};",
+        (("var x={score:0};", "var x={score:0};globalThis.__ggaAsteroidStore=x;"),),
+    ),
+    # Blarglike.js (GameMaker HTML5): global.gmlplayer_score = floor * nutrients
+    # (gml_Script_scr_update_player_score); the run ends when global.gmlplayer_health reaches 0
+    # ("MISSION SUCCESS ... Press 'R'"), and R sets the score back to 0.
+    "blarglike": (
+        "Adventure/blarglike/web_build/html5game/Blarglike.js",
+        "var G = globalThis.global;"
+        "if (!G || typeof G !== 'object' || G.gmlplayer_score === undefined) return {state:'loading', value:0};"
+        "var v = Number(G.gmlplayer_score); if (!isFinite(v)) v = 0;"
+        "return {state: Number(G.gmlplayer_health) === 0 ? 'terminal' : 'playing', value:v};",
+    ),
 }
 
 
@@ -46,13 +66,21 @@ def install(root: Path) -> list[str]:
     from gga import readers as gga_readers
     from gga.state import Hook, Reader, reader_js
     done = []
-    for gid, (rel, body) in JS_READERS.items():
+    for gid, spec in JS_READERS.items():
+        rel, body = spec[0], spec[1]
+        replace = tuple(spec[2]) if len(spec) > 2 else ()
         path = Path(root) / "assets" / rel
         if not path.is_file():
             print(f"[eval-readers] {gid}: {rel} not found, no reader")
             continue
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
-        gga_readers.READERS[gid] = Reader(game=gid, hooks=(Hook(path=rel, sha256=sha, append=reader_js(body)),),
+        text = path.read_text(encoding="utf-8", errors="replace")
+        missing = [anc for anc, _ in replace if text.count(anc) != 1]
+        if missing:
+            print(f"[eval-readers] {gid}: anchor not found once in {rel}: {missing}; no reader")
+            continue
+        gga_readers.READERS[gid] = Reader(game=gid, hooks=(Hook(path=rel, sha256=sha, replace=replace,
+                                                                append=reader_js(body)),),
                                           note="local measurement reader (gga_harness.eval_readers)")
         done.append(gid)
     print(f"[eval-readers] JS readers installed: {done}; pixel meters: {sorted(PIXEL_METERS)}")

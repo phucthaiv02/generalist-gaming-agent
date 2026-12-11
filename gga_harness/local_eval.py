@@ -364,3 +364,61 @@ def _write(out_path, results: list[dict]) -> dict:
     except OSError:
         pass
     return summary
+
+
+def check_readers(seconds: float = 40.0, game_ids: list[str] | None = None) -> dict:
+    """Play each sample game for ``seconds`` with fixed generic inputs (no model) and print what the score
+    readers see, so a broken reader shows up before the long evaluation (runs while the model loads)."""
+    root = find_root()
+    Game, load_games = _import_gga(root)
+    games = load_games()
+    from .compat import jpeg_bytes, obs_get
+    from .eval_readers import PIXEL_METERS, install
+    install(root)
+    out: dict = {}
+    for gid in game_ids or _order(games):
+        W, H = 1600, 1000
+        cycle = []
+        game = Game(gid)
+        meter = PIXEL_METERS[gid]() if gid in PIXEL_METERS else None
+        seen: list = []
+        try:
+            game.initialize({"minutes": max(0.5, seconds / 60.0), "wall_s": seconds + 120})
+            step = 0
+            while not game.is_terminal() and step < seconds * 5 + 50:
+                obs = game.get_observation()
+                info = obs_get(obs, "info", {}) or {}
+                W = int(obs_get(info, "width", W) or W)
+                H = int(obs_get(info, "height", H) or H)
+                if not cycle:
+                    cycle = [("press_key", {"key": "Space"}), ("press_key", {"key": "Enter"}),
+                             ("click", {"x": W // 2, "y": int(H * 0.37)}), ("click", {"x": W // 2, "y": int(H * 0.78)}),
+                             ("click", {"x": W // 2, "y": H // 2}), ("press_key", {"key": "ArrowUp"}),
+                             ("press_key", {"key": "ArrowLeft"}), ("press_key", {"key": "ArrowRight"}),
+                             ("press_key", {"key": "ArrowDown"})]
+                if meter is not None:
+                    meter.update(jpeg_bytes(obs_get(obs, "image", None)), float(obs_get(obs, "elapsed_s", 0.0) or 0.0))
+                tool, params = cycle[(step // 4) % len(cycle)] if step % 4 == 0 else ("skip", {})
+                game.handle_tool(tool, params)
+                if step % 25 == 0:
+                    sc = game.get_score()
+                    rd = getattr(game, "reading", None) or {}
+                    seen.append({"t": round(float(obs_get(obs, "elapsed_s", 0.0) or 0.0), 1), "score": sc,
+                                 "state": rd.get("state"), "value": rd.get("value"), "best": rd.get("best_value"),
+                                 "reason": rd.get("reason")})
+                step += 1
+        except Exception as exc:  # noqa: BLE001
+            seen.append({"error": repr(exc)[:300]})
+        finally:
+            try:
+                game.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        res = {"readings": seen, "reader": getattr(game, "reader", None) is not None}
+        if meter is not None:
+            res["meter_value"], res["meter"] = meter.value(), meter.details()
+        out[gid] = res
+        last = [s for s in seen if "state" in s][-1:] or seen[-1:]
+        print(f"[reader-check] {gid}: reader={res['reader']} states={sorted({s.get('state') for s in seen if s.get('state')})} "
+              f"last={last} meter={res.get('meter_value')}")
+    return out
