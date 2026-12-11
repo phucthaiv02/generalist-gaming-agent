@@ -127,6 +127,12 @@ if not RERUN and LOCAL_EVAL == 'local' and not SERVER_ERROR:
         (WORK / 'reader_check.json').write_text(json.dumps(READER_CHECK, indent=1, default=str))
     except Exception as e:
         print('reader check failed:', repr(e)[:300])
+    try:   # what each control does, learned from one-input-at-a-time probes (no model needed)
+        from gga_harness.local_eval import check_controls
+        CONTROLS_CHECK = check_controls(seconds=45)
+        (WORK / 'controls_check.json').write_text(json.dumps(CONTROLS_CHECK, indent=1, default=str))
+    except Exception as e:
+        print('controls check failed:', repr(e)[:300])
 
 wait_s = SERVE_DEADLINE_S if (RERUN or LOCAL_EVAL == 'none') else LOCAL_WAIT_S
 ok = SERVER.wait(NOTEBOOK_START + wait_s) if not SERVER_ERROR else False

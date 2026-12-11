@@ -422,3 +422,64 @@ def check_readers(seconds: float = 40.0, game_ids: list[str] | None = None) -> d
         print(f"[reader-check] {gid}: reader={res['reader']} states={sorted({s.get('state') for s in seen if s.get('state')})} "
               f"last={last} meter={res.get('meter_value')}")
     return out
+
+
+def check_controls(seconds: float = 45.0, game_ids: list[str] | None = None) -> dict:
+    """Play each sample game for ``seconds`` with one-input-at-a-time probes (no model) and print what the
+    control-effect learner concluded. The probes come from the brief, as the agent's own start-of-game probes
+    do, plus clicks and mouse moves; nothing here is specific to a game."""
+    root = find_root()
+    Game, load_games = _import_gga(root)
+    games = load_games()
+    from io import BytesIO
+
+    from PIL import Image
+
+    from . import perception as P
+    from .agent import HarnessAgent
+    from .commands import Compiler, parse_program
+    from .compat import ToolTable, jpeg_bytes, obs_get
+    from .effects import EffectLearner
+    out: dict = {}
+    for gid in game_ids or _order(games):
+        game = Game(gid)
+        learner = EffectLearner()
+        try:
+            game.initialize({"minutes": max(0.5, seconds / 60.0), "wall_s": seconds + 120})
+            table = ToolTable(game.tools())
+            step, plan, i, nxt = 0, None, 0, 0.0
+            while not game.is_terminal() and step < seconds * 5 + 50:
+                obs = game.get_observation()
+                info = obs_get(obs, "info", {}) or {}
+                W = int(obs_get(info, "width", 1600) or 1600)
+                H = int(obs_get(info, "height", 1000) or 1000)
+                t = float(obs_get(obs, "elapsed_s", step * 0.2) or step * 0.2)
+                if plan is None:
+                    keys = [p for p in HarnessAgent._probe_plan(info) if not p.startswith("click")]
+                    plan = (["click 500 500", "click 500 370", "click 500 780"] + keys
+                            + ["move 300 300", "move 700 650", "click 300 600", "rclick 650 400"])
+                img = jpeg_bytes(obs_get(obs, "image", None))
+                if img:
+                    learner.observe(P.effect_view(Image.open(BytesIO(img)).convert("RGB")), t)
+                if t >= nxt:
+                    text = plan[i % len(plan)]
+                    i += 1
+                    nxt = t + 1.2
+                    ops = parse_program(text)
+                    learner.on_input(t, text, ops)
+                    act = Compiler(W, H, table, None, None, 250, 2000).compile(ops, False)
+                    game.handle_tool(act.tool, act.params)
+                else:
+                    game.handle_tool("skip", {})
+                step += 1
+        except Exception as exc:  # noqa: BLE001
+            out[gid] = {"error": repr(exc)[:300]}
+        finally:
+            try:
+                game.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if gid not in out:
+            out[gid] = {"controls": learner.summary(), "log": learner.log[-40:]}
+        print(f"[controls-check] {gid}:\n{learner.describe(limit=20) or '  (nothing learned)'}")
+    return out

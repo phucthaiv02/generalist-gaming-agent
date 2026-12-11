@@ -159,3 +159,43 @@ class Runner:
                 if lag > 0:
                     time.sleep(lag)
         return self.game.score
+
+
+class ScrollGame(CoinGame):
+    """No player sprite moves: the arrow keys scroll a textured world under a fixed marker, with a static HUD."""
+
+    def __init__(self, seed=0):
+        super().__init__(seed)
+        rng = random.Random(seed)
+        self.tiles = [[(rng.randrange(40, 220), rng.randrange(40, 220), rng.randrange(40, 220)) for _ in range(60)]
+                      for _ in range(40)]
+        self.cam = [0.0, 0.0]
+        self.started = True
+
+    def tick(self, keys, clicks):
+        v = 6.0
+        if "ArrowLeft" in keys:
+            self.cam[0] -= v
+        if "ArrowRight" in keys:
+            self.cam[0] += v
+        if "ArrowUp" in keys:
+            self.cam[1] -= v
+        if "ArrowDown" in keys:
+            self.cam[1] += v
+
+    def render(self):
+        im = Image.new("RGB", (self.W, self.H), (0, 0, 0))
+        d = ImageDraw.Draw(im)
+        s = 40
+        ox, oy = int(self.cam[0]) % s, int(self.cam[1]) % s
+        bx, by = int(self.cam[0]) // s, int(self.cam[1]) // s
+        for j in range(self.H // s + 2):
+            for i in range(self.W // s + 2):
+                c = self.tiles[(by + j) % 40][(bx + i) % 60]
+                d.rectangle((i * s - ox, j * s - oy, i * s - ox + s - 1, j * s - oy + s - 1), fill=c)
+        d.rectangle((self.W // 2 - 10, self.H // 2 - 10, self.W // 2 + 10, self.H // 2 + 10), outline=(255, 255, 255), width=3)
+        d.rectangle((0, 0, 220, 40), fill=(20, 20, 20))
+        d.text((10, 10), "HUD 123", fill=(255, 255, 255))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()

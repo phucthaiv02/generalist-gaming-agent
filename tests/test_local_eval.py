@@ -86,3 +86,35 @@ def test_local_eval_plumbing(tmp_path):
     assert r["normalized_score"] is None and out["mean_score"] is None and out["games_with_score"] == 0
     assert r.get("coach_score_readings"), "the coach's on-screen score readings are the local proxy"
     assert (tmp_path / "eval.json").exists()
+
+
+class KeyGame(FakeGame):
+    """Routes key tools to the mock coin game, so the control probe has something to learn."""
+
+    def handle_tool(self, tool, params):
+        keys, ticks = set(), 4
+        if tool == "press_key":
+            keys = {params.get("key")}
+        elif tool == "hold_keys":
+            keys = set(params.get("keys") or [])
+        elif tool == "sequence":
+            steps = params.get("steps") or []
+            keys = set((steps[0].get("keys") or [])) if steps else set()
+        self.g.started = True
+        for _ in range(ticks):
+            self.g.tick(keys, [])
+        self.t += 0.2
+        return {"ok": True}
+
+
+def test_check_controls_learns_a_moving_object(tmp_path):
+    _install_fakes(tmp_path)
+    sys.modules["gga.game"].Game = KeyGame
+    try:
+        from gga_harness.local_eval import check_controls
+        out = check_controls(seconds=40, game_ids=["g1"])
+    finally:
+        sys.modules["gga.game"].Game = FakeGame
+    ctl = out["g1"]["controls"]
+    rows = {v: e for ctx in ctl.values() for v, e in ctx.items()}
+    assert rows.get("key:ArrowLeft", {}).get("effect") == "object", rows

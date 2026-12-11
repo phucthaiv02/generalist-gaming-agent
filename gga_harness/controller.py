@@ -22,6 +22,7 @@ CONTROLLER_DOC = """Fast real-time games (shooters, dodging, racing / steering, 
   s.find((r, g, b), tol=30) -> blobs of that colour, largest first; blob.x, blob.y = centre, blob.w, blob.h, blob.n = pixels, blob.rgb, blob.static (unchanged 5 s: HUD, walls)
   s.moving() -> blobs that changed since the last call; s.nearest(blobs, x, y) -> closest blob or None
   s.lead(blob, 0.2) -> predicted (x, y) of a moving blob; s.dist(a, b); s.pixel(x, y) -> (r, g, b)
+  s.controls -> what each input was seen to do (see CONTROLS LEARNED), e.g. s.controls['live']['key:ArrowLeft'] == {'effect': 'camera'|'object'|'at_click'|'mouse'|'screen'|'local'|'none', 'dx': .., 'dy': .., 'at': (x, y), 'n': .., 'share': ..}
   s.mem -> dict kept between calls; s.t -> seconds running; math, random
 Skip static blobs when looking for enemies or targets. Take colours from COLOURS (approximate: tol 30-60). No imports, no while loops; keep it short. CONTROLLER shows what each query found in the recent calls: fix a colour that finds nothing.
 Example:
@@ -43,6 +44,7 @@ class CtlState:
         self.mem, self.t, self.n, self.last = mem, t, n, last
         self.W = self.H = 1000
         self.seen: dict = {}
+        self.controls: dict = {}     # what each input was seen to do: {ctx: {verb: {effect, dx, dy, at, n, share}}}
         self._tracker = tracker if tracker is not None and tracker.view is cur else None
         self._static = self._tracker.static_mask() if self._tracker is not None else None
 
@@ -122,9 +124,10 @@ class Controller:
         self.last_seen: dict = {}
         self.last_ms = 0.0
 
-    def call(self, cur, prev, t: float, tracker=None):
+    def call(self, cur, prev, t: float, tracker=None, controls=None):
         """(command line, '') or (None, failure).  '' means keep the current input."""
         s = CtlState(cur, prev, self.mem, t - self.t0, self.n, self.last, tracker)
+        s.controls = controls or {}
         t0 = time.perf_counter()
         why = ""
         out = None

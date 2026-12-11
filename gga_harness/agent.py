@@ -27,6 +27,7 @@ from .llm import ChatClient, Worker, user_message
 from .memory import GameMemory, RunMemory
 from .prompts import RECONSIDER, REFLECT, SYSTEM_ACT, SYSTEM_COACH
 from .sandbox import extract_code
+from .effects import EffectLearner
 from .strategy import ControllerLibrary, EscapeMemory, score_value
 from .tracelog import RunLog
 
@@ -149,6 +150,7 @@ class HarnessAgent:
         self.esc_pending = None       # (item, sent at) of a replay waiting for its verdict
         self.esc_last_t = -1e9
         self.ctl_lib = ControllerLibrary()
+        self.effects = EffectLearner()
         self.ctl_queued = None        # (src, fn, t): new code waiting for the running version's trial to end
         self.frac_hist = deque(maxlen=50)
 
@@ -198,6 +200,7 @@ class HarnessAgent:
             "step_compute_ms_p50": pct(g["step_ms"], 0.5), "step_compute_ms_p90": pct(g["step_ms"], 0.9),
             "score_readings": self.mem.scores[-20:], "last_notes": self.notes, "events": self.mem.events[-40:],
             "crop_box": self.crop.box, "lessons_after_game": list(self.run.lessons),
+            "controls_learned": self.effects.summary(),
             "known_screens": [{k: it[k] for k in ("id", "cmd", "uses", "ok", "fails", "learned")} for it in self.escapes.items],
             "controller_versions": [{"v": v["v"], "played_s": round(self.ctl_lib.seconds(v, self.last_el if self.last_el != float("inf") else 0.0), 1),
                                      **self.ctl_lib.stats(v), "stops": v["stops"], "broken": bool(v.get("broken"))}
@@ -348,6 +351,8 @@ class HarnessAgent:
             self.ctl_view_now = P.ctl_view(frame, self.crop.fbox)
             self.ctl_samples.append((el, self.ctl_view_now))
             self.tracker.update(self.ctl_view_now, el, held, scene_change=scene)
+            for eff in self.effects.observe(P.effect_view(frame, self.crop.fbox), el, held=bool(held)):
+                self.glog.write("effect", el, **{({"t": "sent_t", "kind": "effect"}.get(k, k)): v for k, v in eff.items()})
             if self.tracker.prev is not None and not P.still(self.tracker.view, self.tracker.prev):
                 px_active = 2 * self.cfg.frozen_eps
                 self.win_active = max(self.win_active, px_active)
@@ -541,6 +546,11 @@ class HarnessAgent:
         self.pointer = (comp.px, comp.py)
         self.last_tool = action.tool
         cmd = fmt_program(ops) or "skip"
+        if ops:
+            try:
+                self.effects.on_input(el, cmd, ops)   # every input is an experiment on what the controls do
+            except Exception as exc:  # noqa: BLE001
+                log.debug("effects: %r", exc)
         e = self.mem.add_input(el, cmd, src, skey if ops else None)
         e["_commit"] = min(self.last_prog_s, self.cfg.commit_max_s) if action.tool == "sequence" else 0.0
         if src in ("actor", "coach") and ops:
@@ -723,6 +733,9 @@ class HarnessAgent:
         if self.turn_hold:
             text.append("MODE turns: only your ACT lines play; nothing else touched the game since your last reply.")
         text.append(self._ctl_brief(el))
+        controls = self.effects.describe()
+        if controls:
+            text.append(controls)
         known = self.escapes.describe()
         if known:
             text.append("KNOWN SCREENS (the harness presses the input that left them as soon as they come back): " + known)
@@ -962,7 +975,7 @@ class HarnessAgent:
             if c.still >= 8:
                 why = "frozen screen"
         if not why and self.ctl_cur is not None:
-            line, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.tracker)
+            line, fail = c.call(self.ctl_cur, self.ctl_prev, el, self.tracker, self.effects.summary())
             self.mode = "ctl"
             self.gstats["ctl_calls"] += 1
             self.gstats["ctl_errors"] += bool(fail)

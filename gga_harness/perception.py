@@ -175,6 +175,15 @@ CTL_CELL = 4
 CTL_TOL = 30
 
 
+def effect_view(frame: Image.Image, fbox=None, width: int = 192) -> np.ndarray:
+    """Plain area-averaged grey view of the game area for measuring what an input did (shifts need
+    a smooth image; ctl_view keeps outlier pixels, which breaks phase correlation)."""
+    im = frame.crop(fbox) if fbox else frame
+    w, h = im.size
+    nh = max(16, int(round(h * width / max(1, w))))
+    return np.asarray(im.convert("L").resize((width, nh), Image.BOX), dtype=np.float32)
+
+
 def ctl_view(frame: Image.Image, fbox=None) -> np.ndarray:
     """Downsample the game area keeping, per block, the pixel most distinct from the background
     (so thin bullets and small sprites survive the reduction)."""
