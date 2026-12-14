@@ -78,7 +78,8 @@ coach (LLM, every few s) --> OBJECTIVE spec (small JSON)     action model (learn
    change per step (pick the model with the lower fit error, which covers both direct and momentum control);
    grid step size for turn-based games; which keys fire, jump or select.
 3. **Objective spec** written by the coach, e.g.
-   `{"mode":"steer","self":"auto","avoid":["orange"],"seek":["blue"],"stay_on":"green","fire":null}`.
+   `{"mode":"steer","self":"auto","avoid":["class 3"],"seek":["class 5"],"stay_on":null,"fire":null}`
+   (classes are the object table's own ids; which ones to avoid or seek is decided in the game, see 2.4).
    Modes: `steer` (dodge / collect / follow a track), `shoot` (steer + aim the pointer or face the nearest
    target + fire when aligned), `grid` (BFS on the learned grid to the nearest seek cell, walls = cells a move
    failed into or classes marked wall), `click` (priority list of click targets with a cadence), `hold`
@@ -105,6 +106,19 @@ coach (LLM, every few s) --> OBJECTIVE spec (small JSON)     action model (learn
 * Rotation/thrust ships and physics platformers fit neither action model well; they stay on `hold`/`code`.
 * Puzzle, strategy and card games gain little; they keep today's coach + actor path.
 * Build cost: ~1.5-2k lines plus tests; about a week of focused work before the first comparison.
+
+### 2.4 What keeps this from becoming a solver
+A solver carries knowledge of one game (its rules, sprites, positions, what to do), written by someone who
+has seen it. The line kept here: the harness may hold abilities that apply to any game (find objects, learn
+what each input does, predict motion, avoid / approach / path-find), never facts about a particular game.
+* No game names, colours, coordinates or rules anywhere in the code; game facts (which object is "self",
+  which classes hurt or help, which mode) are decided at run time from the brief and from what is observed.
+  Prefer evidence over priors: a class whose contact is followed by a score or health drop becomes "avoid",
+  one followed by a gain becomes "seek"; the coach can override.
+* The mode list is a human prior about game *kinds*, which is the grey zone. To keep it from being a disguised
+  solver for the 4 samples, modes and planner settings are designed and tuned only on the Open Jam games
+  (different games); the 4 sample games stay held out and are only measured, never used to tune.
+* Test for every piece: would it be written the same way for a game invented tomorrow?
 
 ## 3. Measurement that has to come first
 1. Add the Open Jam test set as a notebook input; extend local_eval to play its games through our harness with
