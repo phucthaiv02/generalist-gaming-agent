@@ -375,3 +375,26 @@ def test_restart_is_never_learned_as_a_screen_escape():
     agent.run_entry = {"src": "actor", "cmd": "tap Space", "t": 19.8, "_esc": sig}
     agent._escape(20.0, np.ones_like(sig), 1.0, True, 1600, 1000, "k")
     assert [it["cmd"] for it in agent.escapes.items] == ["tap Space"]
+
+
+def test_controller_resumes_after_a_flash_and_coach_prompt_stays_lean():
+    import numpy as np
+    agent = HarnessAgent(HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="mock"))
+    assert agent.cfg.coach.thinking_budget == 2400 and agent.cfg.coach_live_budget == 1200
+    agent._apply_advice("MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```",
+                        5.0, True)
+    before = np.full((48, 64), 40, np.uint8)
+    flash = np.full((48, 64), 250, np.uint8)
+    agent.prev_small_before = before
+    agent._ctl_stop("scene change", 10.0)
+    assert not agent.ctl.on and agent.ctl_pause is not None
+    agent._ctl_flash_resume(10.2, flash)               # still white: stays stopped
+    assert not agent.ctl.on
+    agent._ctl_flash_resume(11.0, before.copy())       # the old screen is back: plays on
+    assert agent.ctl.on and agent.ctl_pause is None
+    # a real new screen that stays for longer than ctl_flash_s does not resume
+    agent._ctl_stop("scene change", 20.0)
+    agent._ctl_flash_resume(31.0, before.copy())
+    assert not agent.ctl.on
+    # bulky sections are repeated only when they change
+    assert agent._changed("controls", "a") and not agent._changed("controls", "a") and agent._changed("controls", "b")

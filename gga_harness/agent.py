@@ -152,6 +152,8 @@ class HarnessAgent:
         self.ctl_lib = ControllerLibrary()
         self.effects = EffectLearner()
         self.ctl_queued = None        # (src, fn, t): new code waiting for the running version's trial to end
+        self.ctl_pause = None         # (t, screen before) when a scene change stopped the controller
+        self.sent = {}                # what the coach was last shown of each bulky context section
         self.frac_hist = deque(maxlen=50)
 
     # =========================================================================================
@@ -389,6 +391,7 @@ class HarnessAgent:
 
         # --- fast tier, in priority order ------------------------------------------------------
         self._ctl_dequeue(el)
+        self._ctl_flash_resume(el, small)
         if self.ctl is not None and self.ctl.on:
             act = self._ctl_step(el, delta, refused, W, H, skey)
             if act is not None:
@@ -734,10 +737,10 @@ class HarnessAgent:
             text.append("MODE turns: only your ACT lines play; nothing else touched the game since your last reply.")
         text.append(self._ctl_brief(el))
         controls = self.effects.describe()
-        if controls:
+        if controls and (not self.cfg.lean_prompt or self._changed("controls", controls)):
             text.append(controls)
         known = self.escapes.describe()
-        if known:
+        if known and (not self.cfg.lean_prompt or self._changed("known", known)):
             text.append("KNOWN SCREENS (the harness presses the input that left them as soon as they come back): " + known)
         bb = self.big_before
         if bb is not None and (self.coach_t is None or bb[2] > self.coach_t):
@@ -907,6 +910,22 @@ class HarnessAgent:
                 return
         self._ctl_install(self.ctl_lib.add(src, el), el, "start", fn)
 
+    def _ctl_flash_resume(self, el, small) -> None:
+        """A hit or explosion flash looks like a scene change; when the old screen is back within ctl_flash_s,
+        the controller plays on instead of waiting for the coach."""
+        c, p = self.ctl, self.ctl_pause
+        if c is None or c.on or p is None or c.stopped != "scene change":
+            return
+        if el - p[0] > self.cfg.ctl_flash_s:
+            self.ctl_pause = None
+            return
+        if el - p[0] >= 0.4 and P.changed_frac(p[1], small) < 0.15:
+            c.on, c.renewed, c.errors, c.still = True, el, 0, 0
+            self.ctl_pause = None
+            self.ctl_lib.start(self.ctl_lib.get(getattr(c, "version", 0) or 0), el)
+            self.mem.event(el, f"controller v{getattr(c, 'version', '?')} resumed after a {el - p[0]:.1f} s flash")
+            self.glog.write("controller", el, action="resume", version=getattr(c, "version", None), note="after flash")
+
     def _ctl_dequeue(self, el) -> None:
         q = self.ctl_queued
         if q is None:
@@ -951,6 +970,7 @@ class HarnessAgent:
             log.info("controller stopped at t=%.0fs after %d calls: %s", el, c.n, why)
         c.on, c.stopped = False, why
         self.ctl_cur = self.ctl_prev = None
+        self.ctl_pause = (el, self.prev_small_before) if why == "scene change" and self.prev_small_before is not None else None
         v = self.ctl_lib.get(getattr(c, "version", 0) or 0)
         played = self.ctl_lib.seconds(v, el) if v is not None else 0.0
         self.ctl_lib.stop(el, why)
@@ -1004,10 +1024,23 @@ class HarnessAgent:
             self._ctl_stop(why, el)
         return None
 
+    def _changed(self, key: str, value) -> bool:
+        """Whether a context section differs from what the coach was last shown (and remember it)."""
+        if self.sent.get(key) == value:
+            return False
+        self.sent[key] = value
+        return True
+
     def _ctl_brief(self, el) -> str:
         parts = []
+        c = self.ctl
+        trouble = (c is None or not c.on or bool(self.ctl_note) or self.coach_replies < 3
+                   or self.ctl_queued is not None or self._ctl_stalled(el))
+        lean = self.cfg.lean_prompt and not trouble
         try:
-            if self.tracker.view is not None:
+            if self.tracker.view is not None and lean:
+                parts.append("COLOURS/MOTION: not repeated while the controller plays without trouble (QUERY can show them).")
+            elif self.tracker.view is not None:
                 parts.append("COLOURS now (approximate rgb, share of the game area, largest blobs as x,y wxh on the "
                              "0-999 grid; static = unchanged for 5 s):\n"
                              + P.palette_text(self.tracker.view, self.tracker.prev, tracker=self.tracker)
@@ -1016,10 +1049,25 @@ class HarnessAgent:
             log.warning("palette error: %r", e)
         if self.ctl is not None:
             note = f" [{self.ctl_note}]" if self.ctl_note else ""
-            parts.append(f"CONTROLLER v{getattr(self.ctl, 'version', '?')}: " + self.ctl.status(el) + note + "\n" + self.ctl.src)
+            head = f"CONTROLLER v{getattr(self.ctl, 'version', '?')}: " + self.ctl.status(el) + note
+            if not self.cfg.lean_prompt or trouble or self._changed("ctl_src", self.ctl.src):
+                parts.append(head + "\n" + self.ctl.src)
+            else:
+                parts.append(head + " (code as shown before)")
         else:
             parts.append("CONTROLLER: none" + (f" ({self.ctl_note})" if self.ctl_note else ""))
         table = self.ctl_lib.table(el)
-        if table:
-            parts.append(table)
+        if table and (not self.cfg.lean_prompt or trouble):
+            parts.append(table)              # the ledger only when the running controller is in trouble
         return "\n".join(parts)
+
+    def _ctl_stalled(self, el) -> bool:
+        """The running controller has played 25 s or more and its last score readings did not go up."""
+        c = self.ctl
+        if c is None or not c.on:
+            return False
+        v = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+        if v is None or self.ctl_lib.seconds(v, el) < 25:
+            return False
+        r = [x for _, x in v["readings"][-3:]]
+        return len(r) >= 3 and max(r) <= r[0]

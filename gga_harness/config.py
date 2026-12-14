@@ -73,6 +73,8 @@ class HarnessConfig:
     trans_frac: float = 0.10
     trans_ratio: float = 4.0
     trans_sure: float = 0.5
+    ctl_flash_s: float = 10.0           # a controller stopped by a scene change resumes if the old screen is back within this
+    lean_prompt: bool = True            # bulky context (colours, motion, controller code, ledgers) only when it changed or matters
     ctl_min_trial_s: float = 20.0       # new code for a controller that runs fine waits until it has played this long
     ctl_slow_s: float = 0.12
 
@@ -106,10 +108,13 @@ class HarnessConfig:
         c.actor = LLMEndpoint(base_url=base_url, api_key="none", model=model, provider="local",
                               max_tokens=56, temperature=0.0, thinking=False, timeout_s=15.0)
         c.coach = LLMEndpoint(base_url=base_url, api_key="none", model=model, provider="local",
-                              max_tokens=1000, temperature=0.6, thinking=True, thinking_budget=2000,
+                              max_tokens=1800, temperature=0.6, thinking=True, thinking_budget=2400,
                               timeout_s=150.0)
         c.coach_every_s = 15.0
-        c.coach_live_budget = 800       # run 1/4: ~10 s coach replies while a controller played were too slow to fix it
+        # reasoning floors: 2400 while discovering, 1200 while a controller plays. Runs 2-3 cut 3-6% of coach replies
+        # at the token limit (1000 out + 800 thinking left no room for controller code); a public write-up saw the
+        # same drop (0.397 -> 0.374) with a 1500 cap.
+        c.coach_live_budget = 1200
         c.trail_hold_ms = 1600
         return c
 
