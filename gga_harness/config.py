@@ -75,6 +75,13 @@ class HarnessConfig:
     trans_sure: float = 0.5
     ctl_flash_s: float = 10.0           # a controller stopped by a scene change resumes if the old screen is back within this
     lean_prompt: bool = True            # bulky context (colours, motion, controller code, ledgers) only when it changed or matters
+    explore_frac: float = 0.0           # share of the episode played by actor + coach experiments before any controller
+    explore_min_s: float = 30.0
+    explore_max_s: float = 150.0
+    rec_cap: int = 120                  # recorded frames kept to test new controller code on
+    rec_every_s: float = 0.5
+    dry_frames: int = 60
+    dry_cap_s: float = 1.5
     ctl_min_trial_s: float = 20.0       # new code for a controller that runs fine waits until it has played this long
     ctl_slow_s: float = 0.12
 
@@ -115,6 +122,7 @@ class HarnessConfig:
         # at the token limit (1000 out + 800 thinking left no room for controller code); a public write-up saw the
         # same drop (0.397 -> 0.374) with a 1500 cap.
         c.coach_live_budget = 1200
+        c.explore_frac = 0.2            # F: the actor and the coach's experiments play first; code waits (A's best Off Line)
         c.trail_hold_ms = 1600
         return c
 

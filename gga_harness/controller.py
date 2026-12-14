@@ -180,6 +180,102 @@ class Controller:
         return "\n".join(out)
 
 
+class _Replay:
+    """Stands in for the tracker on a recorded frame: s.me() and static blobs as they were seen then."""
+
+    def __init__(self, view, me, static):
+        self.view, self._me, self._static = view, me, static
+
+    def me(self):
+        return self._me
+
+    def static_mask(self):
+        return self._static
+
+
+class Recorder:
+    """Frames the game showed (controller view, the player found then, static mask), kept for testing new
+    controller code before it plays: a reservoir over the whole game plus the most recent few."""
+
+    def __init__(self, cap: int = 120, every_s: float = 0.5, recent: int = 3, seed: int = 0):
+        self.cap, self.every_s = cap, every_s
+        self.pool: list = []
+        self.recent: collections.deque = collections.deque(maxlen=recent)
+        self.seen = 0
+        self.last_t = -1e9
+        self.rng = np.random.default_rng(seed)
+
+    def add(self, t: float, view: np.ndarray, me=None, static=None) -> None:
+        item = (t, view.astype(np.uint8), me, None if static is None else np.packbits(static), view.shape[:2])
+        self.recent.append(item)
+        if t - self.last_t < self.every_s:
+            return
+        self.last_t = t
+        self.seen += 1
+        if len(self.pool) < self.cap:
+            self.pool.append(item)
+        else:
+            j = int(self.rng.integers(0, self.seen))
+            if j < self.cap:
+                self.pool[j] = item
+
+    def samples(self, n: int = 60) -> list:
+        """Up to n frames in time order, spread over the game, the most recent ones always included."""
+        pool = sorted(self.pool, key=lambda x: x[0])
+        if len(pool) > n:
+            idx = np.linspace(0, len(pool) - 1, n).round().astype(int)
+            pool = [pool[i] for i in idx]
+        have = {id(x) for x in pool}
+        return pool + [x for x in self.recent if id(x) not in have]
+
+
+def _unpack(item):
+    t, view, me, packed, shape = item
+    static = None
+    if packed is not None:
+        static = np.unpackbits(packed)[: shape[0] * shape[1]].reshape(shape).astype(bool)
+    return t, view.astype(np.int16), me, static
+
+
+def dry_test(fn, src: str, recorder: "Recorder", n: int = 60, cap_s: float = 1.5) -> tuple[str, str]:
+    """Run new controller code on recorded frames before it touches the game.
+    Returns (reason to reject or '', report for the coach)."""
+    items = recorder.samples(n)
+    if not items:
+        return "", ""
+    shadow = Controller(fn, src, items[0][0])
+    outs: collections.Counter = collections.Counter()
+    hits: collections.Counter = collections.Counter()
+    total: collections.Counter = collections.Counter()
+    prev, done, t_start = None, 0, time.perf_counter()
+    for item in items:
+        t, view, me, static = _unpack(item)
+        rep = _Replay(view, me, static)
+        text, err = shadow.call(view, prev if prev is not None and prev.shape == view.shape else None, t, rep)
+        if err:
+            return f"{err} (on a frame recorded at t={t:.0f}s)", ""
+        outs[text or "(keep)"] += 1
+        for q, k in shadow.last_seen.items():
+            total[q] += 1
+            hits[q] += len(k) > 0
+        if text:
+            shadow.last = text
+        prev, done = view, done + 1
+        if time.perf_counter() - t_start > cap_s:
+            break
+    looks = [q for q in total if q[0] in ("find", "moving")]
+    if looks and done >= 10 and all(hits[q] <= 0.05 * total[q] for q in looks) and len(outs) == 1:
+        names = ", ".join(f"s.find({q[1]}, tol={q[2]})" if q[0] == "find" else "s.moving()" for q in looks[:4])
+        return (f"on {done} recorded frames {names} found nothing in 95% or more of them and the code always "
+                f"answered {next(iter(outs))[:50]!r}: pick colours from COLOURS"), ""
+    lines = [f"TEST on {done} recorded frames (t={items[0][0]:.0f}-{items[done - 1][0]:.0f}s): "
+             + ", ".join(f"{c[:50]} {100 * k // done}%" for c, k in outs.most_common(4))]
+    for q in list(total)[:6]:
+        name = (f"s.find({q[1]}, tol={q[2]})" if q[0] == "find" else "s.me()" if q[0] == "me" else "s.moving()")
+        lines.append(f"  {name}: found something on {100 * hits[q] // max(1, total[q])}% of the frames")
+    return "", "\n".join(lines)
+
+
 def dry_run(fn, src: str, samples, tracker) -> str:
     """Run a freshly compiled controller on recent views before it touches the game; '' when fine."""
     if not samples:

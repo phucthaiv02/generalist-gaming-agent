@@ -92,6 +92,7 @@ def test_agent_end_to_end_with_mock_server():
     Handler.calls.clear()
     cfg = HarnessConfig.preset_kaggle(base_url=url, model="mock")
     cfg.coach_every_s = 4.0
+    cfg.explore_min_s = 5.0         # a short explore phase: code waits, passes its test, then plays
     agent = HarnessAgent(cfg)
     try:
         score = Runner(agent, CoinGame(seed=1), seconds=20.0).run()
@@ -398,3 +399,28 @@ def test_controller_resumes_after_a_flash_and_coach_prompt_stays_lean():
     assert not agent.ctl.on
     # bulky sections are repeated only when they change
     assert agent._changed("controls", "a") and not agent._changed("controls", "a") and agent._changed("controls", "b")
+
+
+def test_explore_phase_holds_code_until_it_ends_and_tests_it_on_recorded_frames():
+    import numpy as np
+    agent = HarnessAgent(HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="mock"))
+    agent._explore_gate({"remaining_s": 600}, 0.2)
+    assert abs(agent.explore_end - 120.2) < 0.5           # 20% of a 10-minute episode
+    rng = np.random.default_rng(0)
+    for i in range(80):                                   # a dark field with a red square moving right
+        v = np.full((64, 64, 3), 20, np.int16)
+        v[30:34, i % 60:i % 60 + 4] = (220, 30, 30)
+        agent.rec.add(0.5 * i, v)
+    good = "MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    r = s.find((220, 30, 30))\n    return 'hold ArrowLeft' if r and r[0].x > 500 else 'hold ArrowRight'\n```"
+    agent._apply_advice(good, 50.0, True)
+    assert agent.ctl is None and agent.ctl_pending is not None, "code must wait for the explore phase"
+    assert "TEST on" in agent.ctl_note and "found something on 100%" in agent.ctl_note
+    bad = "MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    r = s.find((10, 200, 10))\n    return 'hold ArrowLeft' if r else 'hold ArrowRight'\n```"
+    agent._apply_advice(bad, 60.0, True)
+    assert "rejected" in agent.ctl_note and "found nothing" in agent.ctl_note
+    assert "ArrowLeft' if r and" in agent.ctl_pending[0], "a rejected version leaves the pending one alone"
+    crash = "MODE: live\nACT: wait 100\nCODE:\n```python\ndef control(s):\n    return s.find((250, 250, 0))[0].x\n```"
+    agent._apply_advice(crash, 70.0, True)
+    assert "rejected" in agent.ctl_note and "IndexError" in agent.ctl_note
+    agent._explore_gate({"remaining_s": 470}, 121.0)
+    assert agent.ctl is not None and agent.ctl.on and agent.ctl_pending is None

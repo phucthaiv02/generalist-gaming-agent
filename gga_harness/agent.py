@@ -22,7 +22,7 @@ from .coach import Conversation, coach_call, parse_fields
 from .commands import Compiler, fmt_program, norm_key, parse_program, uses_mouse
 from .compat import Action, ToolTable, jpeg_bytes, obs_get, refusal_text, was_restarted
 from .config import HarnessConfig
-from .controller import Controller, compile_controller, dry_run
+from .controller import Controller, Recorder, compile_controller, dry_run, dry_test
 from .llm import ChatClient, Worker, user_message
 from .memory import GameMemory, RunMemory
 from .prompts import RECONSIDER, REFLECT, SYSTEM_ACT, SYSTEM_COACH
@@ -41,6 +41,10 @@ MENU_RE = re.compile(r"title|menu|start screen|splash|press (any key|a key|space
                      r"game ?over|you (died|lose|lost)|try again|retry|continue\?|paused|level (complete|cleared|select)|"
                      r"stage clear|victory|you win|dialog|pop-?up|modal|enter (your )?name|loading", re.I)
 ESCAPE_VERDICT_S = 2.5   # a replayed escape that changes no scene within this long counts as failed
+EXPLORE_NOTE = ("EXPLORE phase until t={end:.0f}s: no controller plays yet; you and the actor play. Use it to learn "
+                "the game with short experiments in ACT: each input alone, approaching or touching each kind of "
+                "object, what ends a run and what gives score; write what each one did in LEARNED. You may send "
+                "CODE already: it is tested on recorded frames of this game and starts when the phase ends.")
 ESCAPE_LEARN_S = 3.0     # a scene change this soon after an input sent from a still, fresh screen credits it
 RESTART_EVERY_S = 20.0   # a key the brief names as restart/reset is let through at most this often (ctl/actor)
 _K = r"['\"‘’“”]?([A-Za-z0-9]|Space|Enter|Esc(?:ape)?|Backspace|Tab)['\"‘’“”]?"
@@ -111,6 +115,9 @@ class HarnessAgent:
         self.notes = ""
         self.frames: deque = deque(maxlen=48)          # (t, jpeg bytes)
         self.ctl_samples: deque = deque(maxlen=3)
+        self.rec = Recorder(self.cfg.rec_cap, self.cfg.rec_every_s)
+        self.explore_end = None       # game time when controllers may start (set from the episode length)
+        self.ctl_pending = None       # (src, fn, t, report): code that passed its test during the explore phase
         self.ctl_view_now = None
         self.prev_small = None
         self.prev_small_before = None
@@ -353,6 +360,10 @@ class HarnessAgent:
             self.ctl_view_now = P.ctl_view(frame, self.crop.fbox)
             self.ctl_samples.append((el, self.ctl_view_now))
             self.tracker.update(self.ctl_view_now, el, held, scene_change=scene)
+            try:
+                self.rec.add(el, self.ctl_view_now, self.tracker.me(), self.tracker.static_mask())
+            except Exception as e:  # noqa: BLE001
+                log.debug("recorder: %r", e)
             for eff in self.effects.observe(P.effect_view(frame, self.crop.fbox), el, held=bool(held)):
                 self.glog.write("effect", el, **{({"t": "sent_t", "kind": "effect"}.get(k, k)): v for k, v in eff.items()})
             if self.tracker.prev is not None and not P.still(self.tracker.view, self.tracker.prev):
@@ -390,6 +401,7 @@ class HarnessAgent:
             self._start_coach(info, el, refused)
 
         # --- fast tier, in priority order ------------------------------------------------------
+        self._explore_gate(info, el)
         self._ctl_dequeue(el)
         self._ctl_flash_resume(el, small)
         if self.ctl is not None and self.ctl.on:
@@ -735,6 +747,8 @@ class HarnessAgent:
             self.mem.query = ""
         if self.turn_hold:
             text.append("MODE turns: only your ACT lines play; nothing else touched the game since your last reply.")
+        if self._exploring(el):
+            text.append(EXPLORE_NOTE.format(end=self.explore_end))
         text.append(self._ctl_brief(el))
         controls = self.effects.describe()
         if controls and (not self.cfg.lean_prompt or self._changed("controls", controls)):
@@ -877,6 +891,9 @@ class HarnessAgent:
                     self.glog.write("controller", el, action="resume", version=getattr(self.ctl, "version", None))
                     self.ctl_lib.start(self.ctl_lib.get(self.ctl.version), el)
                 self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
+            elif head.startswith(("none", "no", "stop", "n/a", "-")) and self.ctl_pending is not None:
+                self.ctl_pending = None
+                self.glog.write("controller", el, action="pending dropped")
             elif head.startswith(("none", "no", "stop", "n/a", "-")) and self.ctl is not None:
                 self._ctl_stop("the coach said none", el)
                 self.ctl = None
@@ -889,13 +906,24 @@ class HarnessAgent:
             self.ctl.on, self.ctl.renewed, self.ctl.errors, self.ctl.still = True, el, 0, 0
             return
         fn, err = compile_controller(src)
-        if fn is not None:
+        report = ""
+        if fn is not None and self.cfg.explore_frac > 0:
+            err, report = dry_test(fn, src, self.rec, self.cfg.dry_frames, self.cfg.dry_cap_s)
+        elif fn is not None:
             err = dry_run(fn, src, list(self.ctl_samples), self.tracker)
         if err:
             self.ctl_note = f"your last controller was rejected: {err}"
             self.mem.event(el, "controller rejected: " + err)
             self.glog.write("controller", el, action="reject", reason=err, source=src)
             log.info("controller rejected at t=%.0fs: %s", el, err)
+            return
+        if report:
+            self.glog.write("controller", el, action="test", report=report)
+        if self._exploring(el):
+            self.ctl_pending = (src, fn, el, report)
+            self.ctl_note = (f"EXPLORE phase: your code passed its test and starts at t={self.explore_end:.0f}s "
+                             f"(send new CODE to replace it).\n{report}").strip()
+            self.glog.write("controller", el, action="pending", source=src)
             return
         c = self.ctl
         if c is not None and c.on and self.cfg.ctl_min_trial_s > 0:
@@ -908,7 +936,27 @@ class HarnessAgent:
                                  f"played {self.cfg.ctl_min_trial_s:.0f} s (or stops)")
                 self.glog.write("controller", el, action="queue", version_running=c.version, source=src)
                 return
-        self._ctl_install(self.ctl_lib.add(src, el), el, "start", fn)
+        if self._ctl_install(self.ctl_lib.add(src, el), el, "start", fn) and report:
+            self.ctl_note = report
+
+    def _exploring(self, el) -> bool:
+        return self.cfg.explore_frac > 0 and self.explore_end is not None and el < self.explore_end
+
+    def _explore_gate(self, info, el) -> None:
+        """Set the end of the explore phase once the episode length is known; start the pending code then."""
+        if self.cfg.explore_frac <= 0:
+            return
+        if self.explore_end is None:
+            rem = info.get("remaining_s") if isinstance(info, dict) else None
+            episode = el + float(rem) if rem is not None else 600.0
+            self.explore_end = min(self.cfg.explore_max_s, max(self.cfg.explore_min_s, self.cfg.explore_frac * episode))
+            self.glog.write("explore", el, until=round(self.explore_end, 1))
+        if self.ctl_pending is not None and el >= self.explore_end:
+            src, fn, _, report = self.ctl_pending
+            self.ctl_pending = None
+            self.mem.event(el, "explore phase over: the controller starts")
+            if self._ctl_install(self.ctl_lib.add(src, el), el, "start", fn) and report:
+                self.ctl_note = report
 
     def _ctl_flash_resume(self, el, small) -> None:
         """A hit or explosion flash looks like a scene change; when the old screen is back within ctl_flash_s,
