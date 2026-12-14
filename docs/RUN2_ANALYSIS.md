@@ -63,20 +63,28 @@ Leaderboard: A (code 6413268) 0.198, B (fabc576) 0.170; C (abfa065) submitted.
 * **Controllers are still replaced every ~20 s** (19–24 versions per game): the trial queue just makes each
   version last exactly 20 s.
 
-# True scores (score readers, Kaggle Versions 10-12; 4 sample games × 2 plays)
+# True scores (score readers, Kaggle Versions 10-13, 15; 4 sample games × 2 plays)
 
-| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf |
-|---|---|---|---|---|
-| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 |
-| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 |
-| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 |
-| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 |
-| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 |
-| **mean** | **0.308** | **0.282** | **0.252** | **0.257** |
-| leaderboard | 0.198 | 0.170 | 0.200 | (submitted) |
+| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf | E ba45c0b |
+|---|---|---|---|---|---|
+| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 | 0.725 / 0.620 |
+| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 | 0.250 / 0.210 |
+| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 | 0.056 / 0.042 |
+| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 | 0.006 / 0.001 |
+| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 | 0.259 / 0.218 |
+| **mean** | **0.308** | **0.282** | **0.252** | **0.257** | **0.239** |
+| leaderboard | 0.198 | 0.170 | 0.200 | 0.196 | - |
 
 D (control-effect learner) ran with the first learner, whose control table had false "object" rows from
 background drift (fixed in 332f3d9); its coach saw some wrong control information.
 
 On the 4 sample games A ≥ B ≥ C, but the two plays of one version differ by 0.02–0.08, as much as the versions
 differ; the leaderboard (32 games, one play) does not follow the same order (C 0.200 ≥ A 0.198 > B 0.170).
+
+E (Version 15: reasoning floors 2400/1200, lean coach prompt, controller resume after a flash) scored 0.239.
+Coach prompts stayed at ~29-30K tokens per call (D: 28-32K) with ~78% cached, so the gated sections were not
+where the tokens go: the conversation history and the screenshots are. The flash resume never fired in 8 games.
+In Off Line the bigger budget made replies longer (1258/1836 completion tokens per call, D 1035/1049) and slower
+(p50 6.7/11.8 s, D 6.3/6.3 s), with 22-23 controller versions in 10 minutes; Off Line fell to 0.056/0.042.
+A (no controller versions; in Off Line the coach and actor played the first ~250-310 s before any controller)
+is still the best measured version. With 2 plays the SD of a version mean is ~0.03, so A - E (0.07) is ~2 SD.
