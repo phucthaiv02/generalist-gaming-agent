@@ -118,6 +118,7 @@ class HarnessAgent:
         self.rec = Recorder(self.cfg.rec_cap, self.cfg.rec_every_s)
         self.explore_end = None       # game time when controllers may start (set from the episode length)
         self.ctl_pending = None       # (src, fn, t, report): code that passed its test during the explore phase
+        self.ctl_hold_until = -1.0    # G: the best version plays untouched until then (new code waits)
         self.ctl_view_now = None
         self.prev_small = None
         self.prev_small_before = None
@@ -402,6 +403,7 @@ class HarnessAgent:
 
         # --- fast tier, in priority order ------------------------------------------------------
         self._explore_gate(info, el)
+        self._ctl_judge(el)
         self._ctl_dequeue(el)
         self._ctl_flash_resume(el, small)
         if self.ctl is not None and self.ctl.on:
@@ -929,6 +931,13 @@ class HarnessAgent:
         if c is not None and c.on and self.cfg.ctl_min_trial_s > 0:
             cur = self.ctl_lib.get(getattr(c, "version", 0) or 0)
             played = self.ctl_lib.seconds(cur, el) if cur is not None else 1e9
+            if el < self.ctl_hold_until:
+                self.ctl_queued = (src, fn, el)
+                self.ctl_note = (f"v{c.version} is the best version so far and plays untouched until "
+                                 f"t={self.ctl_hold_until:.0f}s; your new code (tested) starts then. "
+                                 f"Until then answer CODE: keep.\n{report}").strip()
+                self.glog.write("controller", el, action="queue", version_running=c.version, source=src, why="hold")
+                return
             if played < self.cfg.ctl_min_trial_s:
                 # run 2: Off Line went through 26-29 versions of 5-30 s each, none judged on its play
                 self.ctl_queued = (src, fn, el)
@@ -974,6 +983,34 @@ class HarnessAgent:
             self.mem.event(el, f"controller v{getattr(c, 'version', '?')} resumed after a {el - p[0]:.1f} s flash")
             self.glog.write("controller", el, action="resume", version=getattr(c, "version", None), note="after flash")
 
+    def _ctl_judge(self, el) -> None:
+        """G (champion/challenger): when a new version has played its trial, compare its best score reading with
+        the best earlier version's; if it is lower, go back to that one and let it play untouched for a while."""
+        if not self.cfg.ctl_judge:
+            return
+        c = self.ctl
+        if c is None or not c.on:
+            return
+        v = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+        if v is None or v.get("judged") or self.ctl_lib.seconds(v, el) < self.cfg.ctl_min_trial_s:
+            return
+        v["judged"] = True
+        mine = self.ctl_lib.stats(v)["best"]
+        champ = self.ctl_lib.best(exclude=v, min_s=self.cfg.ctl_min_trial_s, t=el)
+        if mine is None or champ is None:
+            return
+        theirs = self.ctl_lib.stats(champ)["best"]
+        self.glog.write("controller", el, action="judge", version=v["v"], best=mine, champion=champ["v"],
+                        champion_best=theirs)
+        if theirs is not None and mine < theirs:
+            if self._ctl_install(champ, el, "revert"):
+                self.ctl_hold_until = el + self.cfg.ctl_champ_hold_s
+                self.ctl_note = (f"v{v['v']} scored at best {mine:g} in its {self.cfg.ctl_min_trial_s:.0f} s trial, "
+                                 f"below v{champ['v']}'s {theirs:g}: the harness went back to v{champ['v']}, which "
+                                 f"plays untouched until t={self.ctl_hold_until:.0f}s. Answer CODE: keep until then; "
+                                 f"new code you send is tested and waits.")
+                self.mem.event(el, f"v{v['v']} lost to v{champ['v']} ({mine:g} < {theirs:g}): back to v{champ['v']}")
+
     def _ctl_dequeue(self, el) -> None:
         q = self.ctl_queued
         if q is None:
@@ -982,6 +1019,8 @@ class HarnessAgent:
         if c is not None and c.on:
             cur = self.ctl_lib.get(getattr(c, "version", 0) or 0)
             if cur is not None and self.ctl_lib.seconds(cur, el) < self.cfg.ctl_min_trial_s:
+                return
+            if el < self.ctl_hold_until:
                 return
         self.ctl_queued = None
         self._ctl_install(self.ctl_lib.add(q[0], el), el, "start", q[1])

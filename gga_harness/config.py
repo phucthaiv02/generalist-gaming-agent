@@ -82,6 +82,8 @@ class HarnessConfig:
     rec_every_s: float = 0.5
     dry_frames: int = 60
     dry_cap_s: float = 1.5
+    ctl_judge: bool = False             # G: champion/challenger: a new version that scores below the best one after
+    ctl_champ_hold_s: float = 25.0      #    its trial goes back to the best; the best then plays this long untouched
     ctl_min_trial_s: float = 20.0       # new code for a controller that runs fine waits until it has played this long
     ctl_slow_s: float = 0.12
 
@@ -122,6 +124,8 @@ class HarnessConfig:
         # at the token limit (1000 out + 800 thinking left no room for controller code); a public write-up saw the
         # same drop (0.397 -> 0.374) with a 1500 cap.
         c.coach_live_budget = 1200
+        c.ctl_judge = True              # G: run F had 17-23 controller versions per real-time game
+        c.ctl_min_trial_s = 30.0
         c.explore_frac = 0.2            # F: the actor and the coach's experiments play first; code waits (A's best Off Line)
         c.trail_hold_ms = 1600
         return c

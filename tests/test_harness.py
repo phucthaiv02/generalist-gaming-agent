@@ -353,10 +353,10 @@ def test_new_controller_code_waits_for_the_running_trial():
     assert agent.ctl.version == 1 and agent.ctl_queued is not None
     agent._ctl_dequeue(25.0)
     assert agent.ctl.version == 1
-    agent._ctl_dequeue(31.0)                   # v1 has played 21 s: b starts
+    agent._ctl_dequeue(10.0 + cfg.ctl_min_trial_s + 1)   # v1 has played its trial: b starts
     assert agent.ctl.version == 2 and agent.ctl_queued is None
-    agent._ctl_advice(a, 33.0)                 # a is v1 again, queued behind v2's trial
-    agent._ctl_advice("CODE: keep", 34.0)      # the coach's latest word wins
+    agent._ctl_advice(a, 43.0)                 # a is v1 again, queued behind v2's trial
+    agent._ctl_advice("CODE: keep", 44.0)      # the coach's latest word wins
     assert agent.ctl_queued is None and agent.ctl.version == 2
 
 
@@ -440,3 +440,28 @@ def test_dry_test_accepts_code_that_uses_lead():
     assert fn is not None, err
     err, report = dry_test(fn, src, rec)
     assert err == "" and "TEST on" in report
+
+
+def test_challenger_that_scores_below_the_champion_goes_back_to_it():
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
+    cfg.explore_frac = 0.0
+    agent = HarnessAgent(cfg)
+    a = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```"
+    b = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowLeft'\n```"
+    c = "CODE:\n```python\ndef control(s):\n    return 'hold ArrowUp'\n```"
+    agent._ctl_advice(a, 10.0)
+    for t, x in ((15, 10), (25, 60), (35, 90)):
+        agent.ctl_lib.reading(t, x)
+    agent._ctl_judge(41.0)                     # v1 judged: nobody to compare with, it stays
+    agent._ctl_advice(b, 42.0)
+    assert agent.ctl.version == 2
+    for t, x in ((50, 5), (60, 30), (70, 40)):
+        agent.ctl_lib.reading(t, x)
+    agent._ctl_judge(73.0)                     # v2's best 40 < v1's 90: back to v1, held
+    assert agent.ctl.version == 1 and agent.ctl_hold_until > 73.0 and "went back to v1" in agent.ctl_note
+    agent._ctl_advice(c, 80.0)                 # new code during the hold waits
+    assert agent.ctl.version == 1 and agent.ctl_queued is not None
+    agent._ctl_dequeue(90.0)
+    assert agent.ctl.version == 1
+    agent._ctl_dequeue(agent.ctl_hold_until + 0.1)
+    assert agent.ctl.version == 3
