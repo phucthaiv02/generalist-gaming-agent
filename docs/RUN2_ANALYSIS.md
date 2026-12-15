@@ -63,17 +63,17 @@ Leaderboard: A (code 6413268) 0.198, B (fabc576) 0.170; C (abfa065) submitted.
 * **Controllers are still replaced every ~20 s** (19–24 versions per game): the trial queue just makes each
   version last exactly 20 s.
 
-# True scores (score readers, Kaggle Versions 10-13, 15; 4 sample games × 2 plays)
+# True scores (score readers, Kaggle Versions 10-13, 15, 17; 4 sample games × 2 plays)
 
-| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf | E ba45c0b |
-|---|---|---|---|---|---|
-| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 | 0.725 / 0.620 |
-| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 | 0.250 / 0.210 |
-| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 | 0.056 / 0.042 |
-| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 | 0.006 / 0.001 |
-| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 | 0.259 / 0.218 |
-| **mean** | **0.308** | **0.282** | **0.252** | **0.257** | **0.239** |
-| leaderboard | 0.198 | 0.170 | 0.200 | 0.196 | - |
+| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf | E ba45c0b | F 31e5843 |
+|---|---|---|---|---|---|---|
+| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 | 0.725 / 0.620 | 0.707 / 0.850 |
+| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 | 0.250 / 0.210 | 0.260 / 0.328 |
+| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 | 0.056 / 0.042 | 0.074 / 0.058 |
+| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 | 0.006 / 0.001 | 0.006 / 0.003 |
+| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 | 0.259 / 0.218 | 0.262 / 0.310 |
+| **mean** | **0.308** | **0.282** | **0.252** | **0.257** | **0.239** | **0.286** |
+| leaderboard | 0.198 | 0.170 | 0.200 | 0.196 | 0.189 | - |
 
 D (control-effect learner) ran with the first learner, whose control table had false "object" rows from
 background drift (fixed in 332f3d9); its coach saw some wrong control information.
@@ -88,3 +88,11 @@ In Off Line the bigger budget made replies longer (1258/1836 completion tokens p
 (p50 6.7/11.8 s, D 6.3/6.3 s), with 22-23 controller versions in 10 minutes; Off Line fell to 0.056/0.042.
 A (no controller versions; in Off Line the coach and actor played the first ~250-310 s before any controller)
 is still the best measured version. With 2 plays the SD of a version mean is ~0.03, so A - E (0.07) is ~2 SD.
+
+F (Version 17: explore phase of 20% of the episode before any controller, controller code tested on ~60 recorded
+frames before it plays) scored 0.286, between B and A. Asteroid 0.260/0.328 is the best pair since A; Off Line
+0.074/0.058 is still far from A's 0.137. The explore phase delayed the first controller to t=120 s, but did not
+reduce churn afterwards: 17-23 controller versions in Asteroid and Off Line, 8-10 in Blarglike. The test rejected
+1-2 versions per Asteroid game; one rejection was the harness's fault (the replay stand-in lacked
+Tracker.velocity, so code using s.lead() failed), fixed after the run. Coach replies stayed slow in the real-time
+games (p50 7-11 s, 1300-1900 completion tokens). E on the public board: 0.189 (D 0.196, C 0.200, A 0.198).

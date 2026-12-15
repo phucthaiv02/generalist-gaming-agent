@@ -424,3 +424,19 @@ def test_explore_phase_holds_code_until_it_ends_and_tests_it_on_recorded_frames(
     assert "rejected" in agent.ctl_note and "IndexError" in agent.ctl_note
     agent._explore_gate({"remaining_s": 470}, 121.0)
     assert agent.ctl is not None and agent.ctl.on and agent.ctl_pending is None
+
+
+def test_dry_test_accepts_code_that_uses_lead():
+    import numpy as np
+    from gga_harness.controller import Recorder, compile_controller, dry_test
+    rec = Recorder()
+    for i in range(30):
+        v = np.full((64, 64, 3), 20, np.int16)
+        v[30:34, i:i + 4] = (220, 30, 30)
+        rec.add(0.5 * i, v)
+    src = ("def control(s):\n    r = s.find((220, 30, 30))\n    if not r:\n        return ''\n"
+           "    x, y = s.lead(r[0], 0.3)\n    return f'hold Mouse {x} {y}'\n")
+    fn, err = compile_controller(src)
+    assert fn is not None, err
+    err, report = dry_test(fn, src, rec)
+    assert err == "" and "TEST on" in report

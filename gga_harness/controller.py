@@ -192,6 +192,16 @@ class _Replay:
     def static_mask(self):
         return self._static
 
+    def velocity(self, blob):
+        return None              # recorded frames carry no tracks: s.lead() gives the blob's position
+
+    def __getattr__(self, name):
+        # anything else the live tracker offers answers "nothing known" instead of failing the test
+        # (run F: a controller using s.lead() was rejected for a missing Tracker.velocity)
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **k: None
+
 
 class Recorder:
     """Frames the game showed (controller view, the player found then, static mask), kept for testing new
