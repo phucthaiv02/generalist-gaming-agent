@@ -63,17 +63,17 @@ Leaderboard: A (code 6413268) 0.198, B (fabc576) 0.170; C (abfa065) submitted.
 * **Controllers are still replaced every ~20 s** (19–24 versions per game): the trial queue just makes each
   version last exactly 20 s.
 
-# True scores (score readers, Kaggle Versions 10-13, 15, 17; 4 sample games × 2 plays)
+# True scores (score readers, Kaggle Versions 10-13, 15, 17, 19; 4 sample games × 2 plays)
 
-| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf | E ba45c0b | F 31e5843 |
-|---|---|---|---|---|---|---|
-| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 | 0.725 / 0.620 | 0.707 / 0.850 |
-| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 | 0.250 / 0.210 | 0.260 / 0.328 |
-| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 | 0.056 / 0.042 | 0.074 / 0.058 |
-| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 | 0.006 / 0.001 | 0.006 / 0.003 |
-| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 | 0.259 / 0.218 | 0.262 / 0.310 |
-| **mean** | **0.308** | **0.282** | **0.252** | **0.257** | **0.239** | **0.286** |
-| leaderboard | 0.198 | 0.170 | 0.200 | 0.196 | 0.189 | - |
+| game | A 6413268 | B fabc576 | C abfa065 | D 7eb20bf | E ba45c0b | F 31e5843 | G d0da3a5 |
+|---|---|---|---|---|---|---|---|
+| Cavebots | 0.852 / 0.813 | 0.952 / 0.633 | 0.585 / 0.763 | 0.727 / 0.703 | 0.725 / 0.620 | 0.707 / 0.850 | 0.695 / 0.508 |
+| Asteroid Capitalist | 0.361 / 0.224 | 0.205 / 0.278 | 0.321 / 0.217 | 0.222 / 0.224 | 0.250 / 0.210 | 0.260 / 0.328 | 0.276 / 0.247 |
+| Off Line | 0.137 / 0.076 | 0.115 / 0.059 | 0.068 / 0.059 | 0.110 / 0.059 | 0.056 / 0.042 | 0.074 / 0.058 | 0.095 / 0.114 |
+| Blarglike | 0.001 / 0.001 | 0.009 / 0.001 | 0.003 / 0.001 | 0.006 / 0.003 | 0.006 / 0.001 | 0.006 / 0.003 | 0.006 / 0.001 |
+| mean (per play) | 0.338 / 0.279 | 0.320 / 0.243 | 0.244 / 0.260 | 0.266 / 0.247 | 0.259 / 0.218 | 0.262 / 0.310 | 0.268 / 0.218 |
+| **mean** | **0.308** | **0.282** | **0.252** | **0.257** | **0.239** | **0.286** | **0.243** |
+| leaderboard | 0.198 | 0.170 | 0.200 | 0.196 | 0.189 | (submitted) | - |
 
 D (control-effect learner) ran with the first learner, whose control table had false "object" rows from
 background drift (fixed in 332f3d9); its coach saw some wrong control information.
@@ -96,3 +96,22 @@ reduce churn afterwards: 17-23 controller versions in Asteroid and Off Line, 8-1
 1-2 versions per Asteroid game; one rejection was the harness's fault (the replay stand-in lacked
 Tracker.velocity, so code using s.lead() failed), fixed after the run. Coach replies stayed slow in the real-time
 games (p50 7-11 s, 1300-1900 completion tokens). E on the public board: 0.189 (D 0.196, C 0.200, A 0.198).
+
+G (Version 19: F + champion/challenger: a new controller version is judged on its best score reading after a 30-s
+trial and goes back to the best earlier version if it scored lower; that one then plays 25 s untouched) scored
+0.243. The change did what it was built for: 7-10 controller versions per real-time game instead of 17-23, 3-6
+automatic returns to the best version per game, coach replies shorter (~1100 completion tokens instead of
+1300-1900) and faster (p50 4.5-7.5 s). Off Line 0.095/0.114 (mean 0.104) is back to A's level (0.107), its best
+since A. The lower mean comes from Cavebots 0.695/0.508, a game where G never runs a controller (0 versions,
+actor only), so the change cannot have caused it: per-play Cavebots scores range 0.51-0.95 across versions.
+Per game, mean of 2 plays:
+
+| game | A | B | C | D | E | F | G |
+|---|---|---|---|---|---|---|---|
+| Cavebots (no controller) | .833 | .793 | .674 | .715 | .673 | .779 | .602 |
+| Asteroid | .293 | .242 | .269 | .223 | .230 | .294 | .261 |
+| Off Line | .107 | .087 | .064 | .085 | .049 | .066 | .104 |
+| Blarglike | .001 | .005 | .002 | .005 | .004 | .005 | .003 |
+
+The 4-game mean is dominated by Cavebots, whose spread between plays is larger than any version effect. Without
+more games (docs/BIG_CHANGE_RESEARCH.md, section 3) versions cannot be ranked reliably.
