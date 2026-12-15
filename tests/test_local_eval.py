@@ -118,3 +118,39 @@ def test_check_controls_learns_a_moving_object(tmp_path):
     ctl = out["g1"]["controls"]
     rows = {v: e for ctx in ctl.values() for v, e in ctx.items()}
     assert rows.get("key:ArrowLeft", {}).get("effect") == "object", rows
+
+
+def test_jam_eval_plumbing(tmp_path):
+    """A stand-in jam dataset: its tools/extra_games.py patches the (fake) harness, readers give a best value."""
+    import json
+    _install_fakes(tmp_path)
+    jam = tmp_path / "jam"
+    (jam / "tools").mkdir(parents=True)
+    (jam / "data" / "extra_games").mkdir(parents=True)
+    (jam / "data" / "extra_games" / "games_extra.json").write_text(json.dumps({"games": {
+        "j1": {"title": "J1", "genre": "Arcade", "scoring": {"idle": 0, "reference": 10}, "trivial": False},
+        "j2": {"title": "J2", "genre": "Puzzle", "scoring": None, "calibration": {"idle": 3}},
+        "off_line": {"title": "O", "genre": "Arcade", "scoring": {"idle": 0, "reference": 5}}}}))
+    (jam / "tools" / "extra_games.py").write_text(
+        "import gga.game as game\n"
+        "class G(game.Game):\n"
+        "    def stop(self):\n"
+        "        self.reading = {'state': 'playing', 'value': 4, 'best_value': 7}\n"
+        "game.Game = G\n")
+    os.environ["GGA_JAM_ROOT"] = str(jam)
+    from gga_harness import HarnessAgent, HarnessConfig
+    from gga_harness.local_eval import compare_jam, evaluate_jam, jam_games, jam_normalise
+    assert jam_games(jam) == ["j1"] and jam_games(jam, include_unscored=True) == ["j1", "j2"]
+    assert jam_normalise({"scoring": {"idle": 0, "reference": 10}}, 7) == (0.7, True)
+    assert jam_normalise({"scoring": None, "calibration": {"idle": 3}}, 2) == (None, False)
+    from mock_llm import start_server
+    srv, url = start_server()
+    try:
+        agent = HarnessAgent(HarnessConfig.preset_kaggle(base_url=url, model="mock"))
+        out = evaluate_jam(agent, minutes=0.05, out_path=tmp_path / "jam.json", include_unscored=True)
+    finally:
+        srv.shutdown()
+        os.environ.pop("GGA_JAM_ROOT", None)
+    assert out["norm_per_game"] == {"j1": 0.7} and out["n_started"] == 2 and out["n_known"] == 2
+    cmp = compare_jam(out, out)
+    assert cmp["ties"] == 2 and cmp["b_better"] == 0 and cmp["sign_p"] == 1.0

@@ -176,6 +176,85 @@ def _jsonable(params: Any) -> dict:
     return json.loads(json.dumps(params))
 
 
+def _play_episode(agent: Any, Game, gid: str, mins: float, slice_s: float, r: dict, meter=None) -> None:
+    """One episode with the gga harness exactly as the evaluation runs it; fills r in place."""
+    os.environ["GGA_SEED"] = str(r["seed"])
+    os.environ.pop("GGA_BASELINE_SEED", None)
+    game = Game(gid)
+    t0 = time.monotonic()
+    try:
+        game.initialize({"minutes": mins, "wall_s": slice_s})
+        tools = game.tools()
+        while not game.is_terminal():
+            if time.monotonic() - t0 >= slice_s:
+                print(f"[local-eval][{gid}] wall-clock slice reached")
+                break
+            try:
+                obs = game.get_observation()
+            except RuntimeError:
+                if game.is_terminal():
+                    break
+                raise
+            if game.is_terminal():
+                break
+            if meter is not None:
+                try:
+                    from .compat import jpeg_bytes, obs_get
+                    meter.update(jpeg_bytes(obs_get(obs, "image", None)), float(obs_get(obs, "elapsed_s", 0.0) or 0.0))
+                except Exception as exc:  # noqa: BLE001
+                    if r["steps"] < 3:
+                        print(f"[local-eval][{gid}] meter error: {exc!r}")
+            d0 = time.monotonic()
+            try:
+                action = agent.step(obs, tools)
+                tool, params = str(action.tool), _jsonable(action.params)
+            except Exception as exc:  # an agent exception plays skip
+                r["agent_exceptions"] += 1
+                print(f"[local-eval][{gid}] agent error: {exc!r}")
+                tool, params = "skip", {}
+            dt = time.monotonic() - d0
+            r["decision_s_max"] = max(r["decision_s_max"], dt)
+            r["decision_s_sum"] += dt
+            if dt > DECISION_LIMIT_S:
+                r["agent_error"] = f"decision took {dt:.0f}s > {DECISION_LIMIT_S}s"
+                print(f"[local-eval][{gid}] {r['agent_error']}: the game ends here")
+                break
+            res = game.handle_tool(tool, params) or {}
+            r["steps"] += 1
+            if not res.get("ok", False):
+                err = res.get("error")
+                if err != "episode is stopped" and not str(err).startswith("the episode deadline ("):
+                    r["action_errors"] += 1
+                    if r["action_errors"] <= 3:
+                        print(f"[local-eval][{gid}] action refused at step {r['steps']}: {err}")
+            if res.get("dropped"):
+                r["dropped"] += 1
+        if getattr(game, "driver_error", None):
+            raise RuntimeError(f"the game failed: {game.driver_error}")
+        r["status"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        r["status"] = f"error: {exc}"
+        print(f"[local-eval][{gid}] episode error:\n{traceback.format_exc()}")
+    finally:
+        try:
+            r["game_elapsed_s"] = getattr(game, "elapsed_s", None)
+        except Exception:
+            pass
+        try:
+            game.stop()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[local-eval][{gid}] stop() failed: {exc!r}")
+        try:
+            r["score"] = game.get_score()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[local-eval][{gid}] score read failed: {exc!r}")
+        reading = getattr(game, "reading", None)
+        if isinstance(reading, dict):
+            r["state"] = reading.get("state")
+            r["reader_value"] = reading.get("value")
+            r["reader_best"] = reading.get("best_value")
+
+
 def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | None = None,
              out_path: str | Path = "/kaggle/working/local_eval.json", repeats: int = 1) -> dict:
     root = find_root()
@@ -206,82 +285,9 @@ def evaluate(agent: Any, game_ids: list[str] | None = None, minutes: float | Non
                              "action_errors": 0, "dropped": 0, "agent_exceptions": 0,
                              "decision_s_max": 0.0, "decision_s_sum": 0.0}
         print(f"\n[local-eval] game {idx + 1}/{len(plan)}: {gid} ({r['title']}, {r['genre']}) {mins:.0f} min")
-        os.environ["GGA_SEED"] = str(r["seed"])
-        os.environ.pop("GGA_BASELINE_SEED", None)
-        game = Game(gid)
         meter = meters[gid]() if gid in meters else None
         t0 = time.monotonic()
-        try:
-            game.initialize({"minutes": mins, "wall_s": slice_s})
-            tools = game.tools()
-            while not game.is_terminal():
-                if time.monotonic() - t0 >= slice_s:
-                    print(f"[local-eval][{gid}] wall-clock slice reached")
-                    break
-                try:
-                    obs = game.get_observation()
-                except RuntimeError:
-                    if game.is_terminal():
-                        break
-                    raise
-                if game.is_terminal():
-                    break
-                if meter is not None:
-                    try:
-                        from .compat import jpeg_bytes, obs_get
-                        meter.update(jpeg_bytes(obs_get(obs, "image", None)), float(obs_get(obs, "elapsed_s", 0.0) or 0.0))
-                    except Exception as exc:  # noqa: BLE001
-                        if r["steps"] < 3:
-                            print(f"[local-eval][{gid}] meter error: {exc!r}")
-                d0 = time.monotonic()
-                try:
-                    action = agent.step(obs, tools)
-                    tool, params = str(action.tool), _jsonable(action.params)
-                except Exception as exc:  # an agent exception plays skip
-                    r["agent_exceptions"] += 1
-                    print(f"[local-eval][{gid}] agent error: {exc!r}")
-                    tool, params = "skip", {}
-                dt = time.monotonic() - d0
-                r["decision_s_max"] = max(r["decision_s_max"], dt)
-                r["decision_s_sum"] += dt
-                if dt > DECISION_LIMIT_S:
-                    r["agent_error"] = f"decision took {dt:.0f}s > {DECISION_LIMIT_S}s"
-                    print(f"[local-eval][{gid}] {r['agent_error']}: the game ends here")
-                    break
-                res = game.handle_tool(tool, params) or {}
-                r["steps"] += 1
-                if not res.get("ok", False):
-                    err = res.get("error")
-                    if err != "episode is stopped" and not str(err).startswith("the episode deadline ("):
-                        r["action_errors"] += 1
-                        if r["action_errors"] <= 3:
-                            print(f"[local-eval][{gid}] action refused at step {r['steps']}: {err}")
-                if res.get("dropped"):
-                    r["dropped"] += 1
-            if getattr(game, "driver_error", None):
-                raise RuntimeError(f"the game failed: {game.driver_error}")
-            r["status"] = "ok"
-        except Exception as exc:  # noqa: BLE001
-            r["status"] = f"error: {exc}"
-            print(f"[local-eval][{gid}] episode error:\n{traceback.format_exc()}")
-        finally:
-            try:
-                r["game_elapsed_s"] = getattr(game, "elapsed_s", None)
-            except Exception:
-                pass
-            try:
-                game.stop()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[local-eval][{gid}] stop() failed: {exc!r}")
-            try:
-                r["score"] = game.get_score()
-            except Exception as exc:  # noqa: BLE001
-                print(f"[local-eval][{gid}] score read failed: {exc!r}")
-            reading = getattr(game, "reading", None)
-            if isinstance(reading, dict):
-                r["state"] = reading.get("state")
-                r["reader_value"] = reading.get("value")
-                r["reader_best"] = reading.get("best_value")
+        _play_episode(agent, Game, gid, mins, slice_s, r, meter)
         r["normalized_score"] = _clamp(r["score"])
         r["true_source"] = None
         if r["normalized_score"] is not None:
@@ -486,3 +492,160 @@ def check_controls(seconds: float = 45.0, game_ids: list[str] | None = None) -> 
             out[gid] = {"controls": learner.summary(), "log": learner.log[-40:]}
         print(f"[controls-check] {gid}:\n{learner.describe(limit=20) or '  (nothing learned)'}")
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Open Jam test set (Kaggle dataset alexchilton/gga-open-jam-games-test-set): 54 js13k games in the host's
+# games.json format with score readers of the dataset author's. MEASUREMENT ONLY: the agent sees nothing of it
+# beyond what any game gives (description, controls, frames). off_line is left out: it is one of the 4 sample games.
+JAM_SKIP = ("off_line",)
+
+
+def find_jam_root() -> Path | None:
+    env = os.environ.get("GGA_JAM_ROOT")
+    if env and (Path(env) / "tools" / "extra_games.py").is_file():
+        return Path(env)
+    base = Path("/kaggle/input")
+    if base.is_dir():
+        for p in base.rglob("extra_games.py"):
+            if p.parent.name == "tools" and (p.parents[1] / "data" / "extra_games" / "games_extra.json").is_file():
+                return p.parents[1]
+    return None
+
+
+def jam_games(jam_root: Path, include_unscored: bool = False, include_trivial: bool = False) -> list[str]:
+    games = json.loads((jam_root / "data" / "extra_games" / "games_extra.json").read_text())["games"]
+    out = []
+    for gid, e in games.items():
+        if gid in JAM_SKIP:
+            continue
+        if e.get("scoring") is None and not include_unscored:
+            continue
+        if e.get("trivial") and not include_trivial:
+            continue
+        out.append(gid)
+    return sorted(out)
+
+
+def jam_normalise(entry: dict, raw) -> tuple[float | None, bool | None]:
+    """(normalised score as the dataset defines it, started = raw above the idle agent's reading)."""
+    if raw is None:
+        return None, None
+    sc = entry.get("scoring") or {}
+    cal = entry.get("calibration") or {}
+    idle = sc.get("idle", cal.get("idle"))
+    ref = sc.get("reference")
+    started = None if idle is None else float(raw) > float(idle)
+    if idle is None or ref is None or float(ref) <= float(idle):
+        return None, started
+    return min(1.0, max(0.0, (float(raw) - float(idle)) / (float(ref) - float(idle)))), started
+
+
+def _load_jam(root: Path, jam_root: Path):
+    """Import the dataset's tools/extra_games.py: it points the gga harness at its games and registers its readers."""
+    import importlib.util
+    _import_gga(root)
+    spec = importlib.util.spec_from_file_location("gga_jam_extra_games", str(jam_root / "tools" / "extra_games.py"))
+    mod = importlib.util.module_from_spec(spec)
+    cwd = os.getcwd()
+    try:
+        os.chdir(str(root))          # the module puts cwd on sys.path to import gga
+        spec.loader.exec_module(mod)
+    finally:
+        os.chdir(cwd)
+    from gga.game import Game
+    return mod, Game
+
+
+def evaluate_jam(agent: Any, game_ids: list[str] | None = None, minutes: float = 2.0,
+                 out_path: str | Path = "/kaggle/working/jam_eval.json", repeats: int = 1,
+                 include_unscored: bool = False) -> dict:
+    """Play the jam games one after another with ONE agent, as evaluate() does, and score them with the dataset's
+    readers. Run it in a process that plays nothing else: the dataset module repoints the gga harness."""
+    root = find_root()
+    jam_root = find_jam_root()
+    if jam_root is None:
+        raise FileNotFoundError("jam test set not found: attach alexchilton/gga-open-jam-games-test-set")
+    mod, Game = _load_jam(root, jam_root)
+    entries = json.loads((jam_root / "data" / "extra_games" / "games_extra.json").read_text())["games"]
+    ids = game_ids or jam_games(jam_root, include_unscored=include_unscored)
+    plan = [(gid, rep) for rep in range(max(1, int(repeats))) for gid in _order(ids)]
+    print(f"[jam-eval] {len(ids)} games x {max(1, int(repeats))}, {minutes} min each, from {jam_root}")
+    results: list[dict] = []
+    for idx, (gid, rep) in enumerate(plan):
+        e = entries[gid]
+        r: dict[str, Any] = {"game_id": gid, "title": e.get("title"), "genre": e.get("genre"), "minutes": minutes,
+                             "seed": _seed(gid, rep), "repeat": rep, "score": None, "steps": 0, "status": "error",
+                             "action_errors": 0, "dropped": 0, "agent_exceptions": 0,
+                             "decision_s_max": 0.0, "decision_s_sum": 0.0}
+        print(f"\n[jam-eval] game {idx + 1}/{len(plan)}: {gid} ({r['title']}, {r['genre']})")
+        t0 = time.monotonic()
+        _play_episode(agent, Game, gid, float(minutes), float(minutes) * 60.0 + SLACK_S, r)
+        raw = r.get("reader_best", r.get("reader_value"))
+        r["raw"] = None if raw is None else float(raw)
+        r["norm"], r["started"] = jam_normalise(e, r["raw"])
+        r["idle"] = (e.get("scoring") or e.get("calibration") or {}).get("idle")
+        r["reference"] = (e.get("scoring") or {}).get("reference")
+        gstats = getattr(agent, "gstats", None)
+        if isinstance(gstats, dict):
+            r["inputs_by_source"] = dict(gstats.get("inputs") or {})
+            r["decisions_by_mode"] = dict(gstats.get("modes") or {})
+        lib = getattr(agent, "ctl_lib", None)
+        r["controller_versions"] = len(getattr(lib, "versions", []) or [])
+        r["wall_s"] = round(time.monotonic() - t0, 1)
+        results.append(r)
+        print(f"[jam-eval][{gid}] {r['status']} | raw {r['raw']} (idle {r['idle']}, ref {r['reference']}) "
+              f"| norm {_fmt(r['norm'])} | started {r['started']} | ctl versions {r['controller_versions']}")
+        _write_jam(out_path, results)
+    summary = _write_jam(out_path, results)
+    print(f"\n[jam-eval] mean norm {_fmt(summary['norm_mean'])} over {summary['n_norm']} games; "
+          f"started {summary['n_started']}/{summary['n_known']} -> {out_path}")
+    return summary
+
+
+def _write_jam(out_path, results: list[dict]) -> dict:
+    per: dict[str, list] = {}
+    raw: dict[str, list] = {}
+    for r in results:
+        raw.setdefault(r["game_id"], []).append(r.get("raw"))
+        if r.get("norm") is not None:
+            per.setdefault(r["game_id"], []).append(r["norm"])
+    norm = {g: round(sum(v) / len(v), 4) for g, v in per.items()}
+    known = [r for r in results if r.get("started") is not None]
+    summary = {"norm_mean": round(sum(norm.values()) / len(norm), 4) if norm else None, "n_norm": len(norm),
+               "norm_per_game": norm, "raw_per_game": raw,
+               "n_started": sum(1 for r in known if r["started"]), "n_known": len(known),
+               "per_game_results": results}
+    try:
+        Path(out_path).write_text(json.dumps(summary, indent=2, default=str))
+    except OSError:
+        pass
+    return summary
+
+
+def compare_jam(a: dict, b: dict) -> dict:
+    """Paired comparison of two jam_eval summaries on raw values per game (higher is better): wins, losses, ties
+    and the sign-test p-value, plus the mean difference of normalised scores on the games both normalise."""
+    ra, rb = a.get("raw_per_game", {}), b.get("raw_per_game", {})
+    wins = losses = ties = 0
+    rows = []
+    for g in sorted(set(ra) & set(rb)):
+        va = [x for x in ra[g] if x is not None]
+        vb = [x for x in rb[g] if x is not None]
+        if not va or not vb:
+            continue
+        ma, mb = sum(va) / len(va), sum(vb) / len(vb)
+        if mb > ma:
+            wins += 1
+        elif mb < ma:
+            losses += 1
+        else:
+            ties += 1
+        rows.append((g, ma, mb))
+    n = wins + losses
+    p = sum(math.comb(n, k) for k in range(0, min(wins, losses) + 1)) * 2 / (2 ** n) if n else 1.0
+    na, nb = a.get("norm_per_game", {}), b.get("norm_per_game", {})
+    both = sorted(set(na) & set(nb))
+    diff = sum(nb[g] - na[g] for g in both) / len(both) if both else None
+    return {"b_better": wins, "b_worse": losses, "ties": ties, "sign_p": round(min(1.0, p), 4),
+            "norm_diff_mean": None if diff is None else round(diff, 4), "n_norm": len(both), "rows": rows}

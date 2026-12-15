@@ -59,11 +59,17 @@ LOCAL_EVAL = 'local'             # commit run only (never in the rerun):
                                  #           with the gga harness directly (no Kaggle scoring server), 10 min each,
                                  #           one Agent instance, scores from game.get_score() -> local_eval.json
                                  #  'smoke': each sample game for SMOKE_MINUTES in a separate gga.game process
+                                 #  'jam':   gga_harness/local_eval.evaluate_jam plays the Open Jam test set (attach
+                                 #           the dataset alexchilton/gga-open-jam-games-test-set), JAM_MINUTES each
                                  #  'none':  just start the model server
 MAKE_SUBMITTABLE = True          # commit run: also start GGAInferenceServer so the version gets the placeholder
                                  # submission.parquet the Submit button needs (the rerun always serves)
 SMOKE_MINUTES = 3
 LOCAL_REPEATS = 2                # 'local': play each sample game this many times (different seeds; ~11 min each)
+JAM_GAMES = None                 # 'jam': None = every scored, non-trivial jam game (off_line, a sample game, left out)
+JAM_MINUTES = 2.0
+JAM_REPEATS = 1
+JAM_UNSCORED = False             # also the games no simple policy scored on (did the agent get them started?)
 LOCAL_WAIT_S = 45 * 60           # commit run: how long to wait for the model before the local evaluation
 WORK = Path('/kaggle/working'); WORK.mkdir(parents=True, exist_ok=True)
 
@@ -192,6 +198,28 @@ if not RERUN and LOCAL_EVAL == 'local' and ok:
         from gga_harness.report import print_report
         if (WORK / 'runs').exists():
             print_report(WORK / 'runs')
+            shutil.make_archive(str(WORK / 'runs'), 'zip', str(WORK / 'runs'))
+    for k in ('GGA_LOG_DIR', 'GGA_VERBOSE'):
+        os.environ.pop(k, None)
+
+if not RERUN and LOCAL_EVAL == 'jam' and ok:
+    # The jam set repoints the gga harness at its own games: nothing else is played in this run.
+    import importlib.util, shutil
+    os.environ.update(GGA_LOG_DIR=str(WORK / 'runs' / 'jam'), GGA_VERBOSE='1', GGA_HEADLESS='1')
+    spec = importlib.util.spec_from_file_location('local_agent', str(WORK / 'agent.py'))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    local_agent = mod.Agent()
+    from gga_harness.local_eval import evaluate_jam
+    t0 = time.time()
+    try:
+        evaluate_jam(local_agent, game_ids=JAM_GAMES, minutes=JAM_MINUTES, repeats=JAM_REPEATS,
+                     include_unscored=JAM_UNSCORED, out_path=WORK / 'jam_eval.json')
+    except Exception as e:
+        import traceback; traceback.print_exc()
+    finally:
+        local_agent.close()
+        print(f'jam evaluation finished in {(time.time() - t0) / 60:.1f} min')
+        if (WORK / 'runs').exists():
             shutil.make_archive(str(WORK / 'runs'), 'zip', str(WORK / 'runs'))
     for k in ('GGA_LOG_DIR', 'GGA_VERBOSE'):
         os.environ.pop(k, None)
