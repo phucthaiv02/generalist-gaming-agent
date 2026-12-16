@@ -115,3 +115,12 @@ Per game, mean of 2 plays:
 
 The 4-game mean is dominated by Cavebots, whose spread between plays is larger than any version effect. Without
 more games (docs/BIG_CHANGE_RESEARCH.md, section 3) versions cannot be ranked reliably.
+
+# Open Jam test set (24 scored, non-trivial js13k games, 2 min each; off_line left out)
+
+Kaggle Version 21 (smoke, G, 4 games) checked the pipeline: every reader returned values, every game ran 120 s.
+Version 22, A 6413268: mean normalised 0.695 over 24 games; 11 of 24 at the 1.0 cap (the dataset's reference
+is a random or fixed-policy agent), 3 games never left the idle reading (falling_down, bridge_the_gap,
+sopwith_back). Raw values in docs/jam/A_6413268.json. Versions are compared on raw values per game
+(local_eval.compare_jam), not on the capped mean. Public board after G: A .198, B .170, C .200, D .196,
+E .189, F .176, G .168.
