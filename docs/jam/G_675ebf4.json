@@ -1,0 +1,109 @@
+{
+ "version": "G 675ebf4 (= d0da3a5 harness)",
+ "kaggle_version": 23,
+ "minutes": 2,
+ "norm_mean": 0.6707,
+ "n_norm": 24,
+ "n_started": 21,
+ "n_known": 24,
+ "raw_per_game": {
+  "dive_and_pick": [
+   2
+  ],
+  "captain_katamov": [
+   1300
+  ],
+  "hyperspace": [
+   5
+  ],
+  "stay_off_the_line": [
+   3438
+  ],
+  "terraform": [
+   3
+  ],
+  "radius_raid": [
+   240
+  ],
+  "super_section": [
+   1769
+  ],
+  "starship_toggle": [
+   1785
+  ],
+  "lovely_drive": [
+   26
+  ],
+  "gauntlet_13c": [
+   10
+  ],
+  "falling_down": [
+   0
+  ],
+  "junojs": [
+   1401
+  ],
+  "lazer_car": [
+   436
+  ],
+  "far_from_ground_control": [
+   1400
+  ],
+  "boing_kat": [
+   38
+  ],
+  "cat_out": [
+   45
+  ],
+  "roads": [
+   682
+  ],
+  "pulse": [
+   14
+  ],
+  "glitched_15": [
+   3
+  ],
+  "backspace_figadore": [
+   18
+  ],
+  "bridge_the_gap": [
+   2
+  ],
+  "reverse_ground_battle": [
+   1300
+  ],
+  "sopwith_back": [
+   0
+  ],
+  "rainbow_dash": [
+   5000
+  ]
+ },
+ "norm_per_game": {
+  "dive_and_pick": 0.6667,
+  "captain_katamov": 0.4062,
+  "hyperspace": 0,
+  "stay_off_the_line": 1,
+  "terraform": 0.0361,
+  "radius_raid": 1,
+  "super_section": 1,
+  "starship_toggle": 0.5934,
+  "lovely_drive": 0.5098,
+  "gauntlet_13c": 1,
+  "falling_down": 0,
+  "junojs": 0.6752,
+  "lazer_car": 0.6488,
+  "far_from_ground_control": 1,
+  "boing_kat": 1,
+  "cat_out": 1,
+  "roads": 0.8337,
+  "pulse": 0.875,
+  "glitched_15": 0.5,
+  "backspace_figadore": 1,
+  "bridge_the_gap": 0.6667,
+  "reverse_ground_battle": 0.6842,
+  "sopwith_back": 0,
+  "rainbow_dash": 1
+ }
+}

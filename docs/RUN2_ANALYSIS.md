@@ -124,3 +124,11 @@ is a random or fixed-policy agent), 3 games never left the idle reading (falling
 sopwith_back). Raw values in docs/jam/A_6413268.json. Versions are compared on raw values per game
 (local_eval.compare_jam), not on the capped mean. Public board after G: A .198, B .170, C .200, D .196,
 E .189, F .176, G .168.
+
+Version 23, G 675ebf4 (the d0da3a5 harness): mean normalised 0.671, started 21/24. Paired with A on raw values
+(local_eval.compare_jam): G better on 10 games, worse on 9, equal on 5; sign-test p = 1.0; mean normalised
+difference -0.025. No measurable difference between A and G on unseen games. One run per game is itself noisy:
+the smoke run of the same G code read roads 2472 against 682 in Version 23 (cat_out 39/45, pulse 9/14,
+glitched_15 2/3). Games where both A and G stay below a random or fixed-policy agent: falling_down (0 vs 102),
+sopwith_back (0 vs 1400), bridge_the_gap (A 0, G 2 vs 3), hyperspace (A 10, G 5; idle 7), terraform (G 3).
+Raw values: docs/jam/A_6413268.json, docs/jam/G_675ebf4.json.
