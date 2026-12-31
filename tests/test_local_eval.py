@@ -197,3 +197,11 @@ def test_jam_arms_plumbing(tmp_path):
     assert out["paired_vs_base"]["H"]["equal"] == 2
     assert (tmp_path / "logs" / "H").is_dir() and (tmp_path / "logs" / "base").is_dir()
     json.loads((tmp_path / "arms.json").read_text())
+
+
+def test_jam_raw_keeps_the_best_over_a_page_reload():
+    from gga_harness.local_eval import jam_raw
+    e = {"scoring": {"idle": 0, "reference": 102}}
+    assert round(jam_raw({"reader_best": 0, "score": 0.8725490196078431}, e)) == 89
+    assert jam_raw({"reader_best": 500, "score": 1.0}, e) == 500
+    assert jam_raw({"reader_best": 3, "score": None}, {"scoring": None}) == 3

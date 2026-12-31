@@ -132,3 +132,40 @@ the smoke run of the same G code read roads 2472 against 682 in Version 23 (cat_
 glitched_15 2/3). Games where both A and G stay below a random or fixed-policy agent: falling_down (0 vs 102),
 sopwith_back (0 vs 1400), bridge_the_gap (A 0, G 2 vs 3), hyperspace (A 10, G 5; idle 7), terraform (G 3).
 Raw values: docs/jam/A_6413268.json, docs/jam/G_675ebf4.json.
+
+## Correction (2026-12-31)
+A's falling_down was 89, not 0: the reading left after the episode starts over when the game reloads its page, while
+get_score() kept 0.8725. The only affected cell in Versions 22-23. Corrected: A mean normalised 0.732, 22/24
+started; G vs A 10 better / 10 worse / 4 equal, relative difference -0.086, 90% interval [-0.231, +0.057].
+Fixed in local_eval.jam_raw. A stays below the random / fixed-policy reference on 13 of 24 games, G on 15.
+
+# Version H (2026-12-31): use the idle model time for different ideas
+
+What the jam logs say (summaries of Versions 22-23)
+* Games were entered; the agent learns too slowly. Median first coach advice at 23-25 s of 120 s, first controller at
+  31 s (A) and 56 s (G); 11-12 coach replies per game. The right idea often came in the last seconds.
+* While no controller played, the coach was asked only every 15 s although it answers in ~6 s, so the explore phase
+  of F/G was the time with the least thinking. In runs 2-3 a coach request was in flight ~54% of the time, and the
+  actor was hardly slower meanwhile (0.50 s vs 0.45 s): the server has room.
+* glitched_15 (G): two "known screens" whose way out was the same key (Escape toggles a pause overlay) replayed each
+  other for the last 30 s.
+* sopwith_back: the score goes negative; raw 0 is the starting value, not "never started".
+
+What others measured without sample-game solvers (Kaggle discussions 774937, 769714)
+* The public 0.429 notebook with its solvers off: 0.181 / 0.194 / 0.186, mean 0.187. Our seven versions average 0.185.
+* The largest effect one team saw was between two runs of the SAME version (e.g. 66,943 vs 2,035 points): one run
+  finds the good idea, the other does not. Loop detectors, stuck-score hints, model-written simulators, latency
+  compensation and past-frame tests gave no proven gain.
+* Paired, interleaved runs with an interval over games; more games before more repeats.
+
+Changes
+1. Scouts: when the coach has written a controller and the score is flat, two extra samples of the same conversation
+   run in parallel, one asked for a different way to play, one for the most robust controller. They are tested on
+   recorded frames off the game loop, wait in a pool, and get a 30-s trial between two runs of the game; the
+   champion/challenger rule keeps or drops them. Server concurrency 2 -> 4.
+2. The coach is asked again at once (6 s) also while no controller plays; no explore delay (code still tested).
+3. Replays that only toggle between still screens are forgotten (4 in 20 s, same input, nothing else happening).
+
+Test: Kaggle Version 24, arms G (with fix 3) and H, same session, same seeds, alternating order, 24 jam games x 5 min.
+Rule fixed before the run: ACCEPT if the 90% interval of the relative difference is above 0; REPEAT with new seeds if
+the mean is at least +0.08 and more games are better than worse; otherwise REJECT.

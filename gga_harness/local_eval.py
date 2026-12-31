@@ -541,6 +541,18 @@ def jam_normalise(entry: dict, raw) -> tuple[float | None, bool | None]:
     return min(1.0, max(0.0, (float(raw) - float(idle)) / (float(ref) - float(idle)))), started
 
 
+def jam_raw(r: dict, entry: dict):
+    """The episode's raw value.  The reading left after stop() starts over when a game reloads its page (falling_down
+    read 0 after an episode scored 0.87), while get_score() keeps the best: take the higher of the two."""
+    raw = r.get("reader_best", r.get("reader_value"))
+    sc = entry.get("scoring") or {}
+    idle, ref, score = sc.get("idle"), sc.get("reference"), r.get("score")
+    if score is None or idle is None or ref is None:
+        return raw
+    kept = float(idle) + float(score) * (float(ref) - float(idle))
+    return kept if raw is None else max(float(raw), round(kept, 4))
+
+
 def _load_jam(root: Path, jam_root: Path):
     """Import the dataset's tools/extra_games.py: it points the gga harness at its games and registers its readers."""
     import importlib.util
@@ -581,7 +593,7 @@ def evaluate_jam(agent: Any, game_ids: list[str] | None = None, minutes: float =
         print(f"\n[jam-eval] game {idx + 1}/{len(plan)}: {gid} ({r['title']}, {r['genre']})")
         t0 = time.monotonic()
         _play_episode(agent, Game, gid, float(minutes), float(minutes) * 60.0 + SLACK_S, r)
-        raw = r.get("reader_best", r.get("reader_value"))
+        raw = jam_raw(r, e)
         r["raw"] = None if raw is None else float(raw)
         r["norm"], r["started"] = jam_normalise(e, r["raw"])
         r["idle"] = (e.get("scoring") or e.get("calibration") or {}).get("idle")
@@ -695,7 +707,7 @@ def evaluate_jam_arms(arms: dict[str, dict], minutes: float = 5.0, repeats: int 
                                      "status": "error", "action_errors": 0, "dropped": 0, "agent_exceptions": 0,
                                      "decision_s_max": 0.0, "decision_s_sum": 0.0}
                 _play_episode(agent, Game, gid, float(minutes), float(minutes) * 60.0 + SLACK_S, r)
-                raw = r.get("reader_best", r.get("reader_value"))
+                raw = jam_raw(r, e)
                 r["raw"] = None if raw is None else float(raw)
                 r["norm"], r["started"] = jam_normalise(e, r["raw"])
                 r["coach_scores"] = list(getattr(getattr(agent, "mem", None), "scores", None) or [])[-60:]
