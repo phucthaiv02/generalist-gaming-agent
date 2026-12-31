@@ -8,7 +8,9 @@ from __future__ import annotations
 import copy
 import re
 
+from .controller import compile_controller, dry_test
 from .llm import ChatClient, ChatResult
+from .sandbox import extract_code
 
 FIELDS = ("SCREEN", "SCORE", "LEARNED", "PLAN", "MODE", "ACT", "CODE", "QUERY", "LESSON")
 _FIELD_RE = re.compile(r"^\s*[\*#]*\s*(" + "|".join(FIELDS) + r")\s*[\*]*\s*:\s*(.*)$", re.I)
@@ -77,3 +79,26 @@ def coach_call(client: ChatClient, system: str, history: list[dict], user: dict,
     res2 = client.chat(fb, thinking=False, max_tokens=client.ep.max_tokens)
     res2.usage = res2.usage or res.usage
     return user, res2
+
+
+def scout_call(client: ChatClient, system: str, history: list[dict], user: dict, task: str, recorder,
+               frames: int, cap_s: float, thinking_budget: int | None = None) -> dict:
+    """One parallel sample of the coach with a different task at the end (the shared prefix stays cached).  Its
+    controller is compiled and tested on recorded frames here, on the worker thread, not in the game loop."""
+    u = copy.deepcopy(user)
+    if isinstance(u["content"], list):
+        u["content"][-1]["text"] += "\n\n" + task
+    else:
+        u["content"] = str(u["content"]) + "\n\n" + task
+    res = client.chat([{"role": "system", "content": system}] + history + [u], thinking_budget=thinking_budget)
+    text = res.text or ""
+    m = re.search(r"(?im)^[ \t*#]*IDEA[ \t*]*:\s*(.+)$", text)
+    out = {"chat": res, "idea": (m.group(1).strip() if m else "")[:200], "src": "", "fn": None, "err": "", "report": ""}
+    out["src"] = extract_code(text, "control") if "def control" in text else ""
+    if not out["src"]:
+        out["err"] = "no controller in the reply"
+        return out
+    out["fn"], out["err"] = compile_controller(out["src"])
+    if out["fn"] is not None:
+        out["err"], out["report"] = dry_test(out["fn"], out["src"], recorder, frames, cap_s)
+    return out

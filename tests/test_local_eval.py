@@ -154,3 +154,46 @@ def test_jam_eval_plumbing(tmp_path):
     assert out["norm_per_game"] == {"j1": 0.7} and out["n_started"] == 2 and out["n_known"] == 2
     cmp = compare_jam(out, out)
     assert cmp["ties"] == 2 and cmp["b_better"] == 0 and cmp["sign_p"] == 1.0
+
+
+def test_paired_ci():
+    from gga_harness.local_eval import paired_ci
+    base = {f"g{i}": [10.0] for i in range(10)}
+    better = {f"g{i}": [20.0] for i in range(10)}
+    r = paired_ci(base, better)
+    assert r["better"] == 10 and r["ci90"][0] > 0 and r["sign_p"] < 0.01
+    same = paired_ci(base, base)
+    assert same["equal"] == 10 and same["rel_diff"] == 0
+
+
+def test_jam_arms_plumbing(tmp_path):
+    import json
+    _install_fakes(tmp_path)
+    jam = tmp_path / "jam"
+    (jam / "tools").mkdir(parents=True)
+    (jam / "data" / "extra_games").mkdir(parents=True)
+    (jam / "data" / "extra_games" / "games_extra.json").write_text(json.dumps({"games": {
+        g: {"title": g, "genre": "Arcade", "scoring": {"idle": 0, "reference": 10}, "trivial": False} for g in ("j1", "j2")}}))
+    (jam / "tools" / "extra_games.py").write_text(
+        "import gga.game as game\n"
+        "class G(game.Game):\n"
+        "    def stop(self):\n"
+        "        self.reading = {'state': 'playing', 'value': 4, 'best_value': 7}\n"
+        "game.Game = G\n")
+    from gga_harness.local_eval import evaluate_jam_arms
+    from mock_llm import start_server
+    srv, url = start_server()
+    keep = {k: os.environ.get(k) for k in ("GGA_JAM_ROOT", "GGA_BASE_URL", "GGA_MODEL", "GGA_LOG_DIR", "GGA_PRESET")}
+    os.environ.update(GGA_JAM_ROOT=str(jam), GGA_BASE_URL=url, GGA_MODEL="mock")
+    try:
+        out = evaluate_jam_arms({"base": {"scouts": 0}, "H": {}}, minutes=0.05, out_path=tmp_path / "arms.json",
+                                log_root=tmp_path / "logs")
+    finally:
+        srv.shutdown()
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    assert [r["arm"] for r in out["results"]] == ["base", "H", "H", "base"]
+    assert all(r["status"] == "ok" and r["raw"] == 7 for r in out["results"])
+    assert out["paired_vs_base"]["H"]["equal"] == 2
+    assert (tmp_path / "logs" / "H").is_dir() and (tmp_path / "logs" / "base").is_dir()
+    json.loads((tmp_path / "arms.json").read_text())

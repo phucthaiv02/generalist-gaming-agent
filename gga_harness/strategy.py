@@ -123,6 +123,14 @@ class ControllerLibrary:
                 self.active["stops"][key] = self.active["stops"].get(key, 0) + 1
         self.active, self.active_since = None, None
 
+    def flat_for(self, v: dict, t: float) -> float:
+        """Seconds since this version's best reading was first reached (its whole play time without readings)."""
+        r = v["readings"]
+        if len(r) < 2:
+            return self.seconds(v, t)
+        top = max(x for _, x in r)
+        return t - next(tt for tt, x in r if x == top)
+
     def reading(self, t: float, value: float | None) -> None:
         if self.active is not None and value is not None:
             self.active["readings"].append((round(t, 1), value))
@@ -155,6 +163,8 @@ class ControllerLibrary:
                   else f"score read {s['first']:g}" if s["n"] == 1 else "no score read")
             stops = ", ".join(f"{k} x{c}" for k, c in v["stops"].items())
             mark = " (running)" if v is self.active else ""
+            if v.get("idea"):
+                mark += f" [other idea: {v['idea'][:90]}]"
             rows.append(f"  v{v['v']}{mark}: played {self.seconds(v, t):.0f} s, {sc}" + (f"; stopped: {stops}" if stops else ""))
         return ("CONTROLLER VERSIONS (what the score did while each played; a version needs ~30 s of play to be "
                 "judged; `CODE: revert vN` brings an earlier one back):\n" + "\n".join(rows))

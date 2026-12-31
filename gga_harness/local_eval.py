@@ -649,3 +649,112 @@ def compare_jam(a: dict, b: dict) -> dict:
     diff = sum(nb[g] - na[g] for g in both) / len(both) if both else None
     return {"b_better": wins, "b_worse": losses, "ties": ties, "sign_p": round(min(1.0, p), 4),
             "norm_diff_mean": None if diff is None else round(diff, 4), "n_norm": len(both), "rows": rows}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Paired arms: two or more configurations of the agent play the same games with the same seeds in ONE session,
+# game by game in alternating order, so server speed, machine and game set are the same for both.
+def make_arm(name: str, overrides: dict, log_root: str | Path | None = None):
+    from .agent import HarnessAgent
+    from .config import HarnessConfig
+    if log_root is not None:
+        os.environ["GGA_LOG_DIR"] = str(Path(log_root) / name)
+    cfg = HarnessConfig.from_env("kaggle")
+    for k, v in overrides.items():
+        if not hasattr(cfg, k):
+            raise AttributeError(f"unknown config field {k!r} in arm {name}")
+        setattr(cfg, k, v)
+    return HarnessAgent(cfg)
+
+
+def evaluate_jam_arms(arms: dict[str, dict], minutes: float = 5.0, repeats: int = 1, game_ids: list[str] | None = None,
+                      out_path: str | Path = "/kaggle/working/jam_arms.json", log_root: str | Path | None = None,
+                      max_wall_s: float | None = None) -> dict:
+    root, jam_root = find_root(), find_jam_root()
+    if jam_root is None:
+        raise FileNotFoundError("jam test set not found: attach alexchilton/gga-open-jam-games-test-set")
+    _, Game = _load_jam(root, jam_root)
+    entries = json.loads((jam_root / "data" / "extra_games" / "games_extra.json").read_text())["games"]
+    ids = _order(game_ids or jam_games(jam_root))
+    agents = {n: make_arm(n, o, log_root) for n, o in arms.items()}
+    names = list(agents)
+    results: list[dict] = []
+    t_all, longest = time.monotonic(), 0.0
+    summary: dict = {}
+    for rep in range(max(1, int(repeats))):
+        for gi, gid in enumerate(ids):
+            if max_wall_s and time.monotonic() - t_all + longest > max_wall_s:
+                print("[arms] wall-clock budget reached")     # whole games only: every game has all arms
+                break
+            t_game = time.monotonic()
+            k = (gi + rep) % len(names)
+            for n in names[k:] + names[:k]:
+                agent, e = agents[n], entries[gid]
+                r: dict[str, Any] = {"arm": n, "game_id": gid, "genre": e.get("genre"), "minutes": minutes,
+                                     "seed": _seed(gid, rep), "repeat": rep, "score": None, "steps": 0,
+                                     "status": "error", "action_errors": 0, "dropped": 0, "agent_exceptions": 0,
+                                     "decision_s_max": 0.0, "decision_s_sum": 0.0}
+                _play_episode(agent, Game, gid, float(minutes), float(minutes) * 60.0 + SLACK_S, r)
+                raw = r.get("reader_best", r.get("reader_value"))
+                r["raw"] = None if raw is None else float(raw)
+                r["norm"], r["started"] = jam_normalise(e, r["raw"])
+                r["coach_scores"] = list(getattr(getattr(agent, "mem", None), "scores", None) or [])[-60:]
+                gs = getattr(agent, "gstats", None) or {}
+                r["inputs"], r["scouts"] = dict(gs.get("inputs") or {}), dict(gs.get("scouts") or {})
+                lat = sorted((gs.get("lat") or {}).get("coach") or [])
+                r["coach_n"], r["coach_p50"] = len(lat), (lat[len(lat) // 2] if lat else None)
+                alat = sorted((gs.get("lat") or {}).get("actor") or [])
+                r["actor_p50"] = alat[len(alat) // 2] if alat else None
+                r["versions"] = [{"v": v["v"], "idea": v.get("idea"), "s": round(v["active_s"], 1),
+                                  "best": max([x for _, x in v["readings"]], default=None)}
+                                 for v in getattr(getattr(agent, "ctl_lib", None), "versions", [])]
+                results.append(r)
+                print(f"[arms] {gid} #{rep} {n}: {r['status']} raw {r['raw']} norm {_fmt(r['norm'])} coach {r['coach_n']}x "
+                      f"{r['coach_p50']}s actor {r['actor_p50']}s versions {len(r['versions'])} scouts {r['scouts']}")
+            longest = max(longest, time.monotonic() - t_game)
+            summary = _write_arms(out_path, results, names)
+    for a in agents.values():
+        a.close()
+    print("[arms]", json.dumps({k: v for k, v in summary.items() if k != "results"}, default=str)[:3000])
+    return summary
+
+
+def paired_ci(base: dict, new: dict, n_boot: int = 4000, seed: int = 0) -> dict:
+    """raw values per game (lists over repeats) of two arms: sign test and a bootstrap over games of the mean
+    symmetric relative difference (new - base) / max(|new|, |base|), which is in [-1, 1] and needs no reference."""
+    import random
+    rows = []
+    for g in sorted(set(base) & set(new)):
+        a, b = [x for x in base[g] if x is not None], [x for x in new[g] if x is not None]
+        if a and b:
+            ma, mb = sum(a) / len(a), sum(b) / len(b)
+            top = max(abs(ma), abs(mb))
+            rows.append((g, ma, mb, 0.0 if top == 0 else max(-1.0, min(1.0, (mb - ma) / top))))
+    if not rows:
+        return {"n": 0}
+    d = [r[3] for r in rows]
+    rng = random.Random(seed)
+    boots = sorted(sum(rng.choice(d) for _ in d) / len(d) for _ in range(n_boot))
+    w, l = sum(x > 0 for x in d), sum(x < 0 for x in d)
+    n = w + l
+    p = min(1.0, sum(math.comb(n, k) for k in range(0, min(w, l) + 1)) * 2 / 2 ** n) if n else 1.0
+    return {"n": len(d), "better": w, "worse": l, "equal": len(d) - n, "sign_p": round(p, 4),
+            "rel_diff": round(sum(d) / len(d), 4), "ci90": [round(boots[int(0.05 * n_boot)], 4), round(boots[int(0.95 * n_boot)], 4)],
+            "rows": rows}
+
+
+def _write_arms(out_path, results: list[dict], names: list[str]) -> dict:
+    raw = {n: {} for n in names}
+    norm = {n: {} for n in names}
+    for r in results:
+        raw[r["arm"]].setdefault(r["game_id"], []).append(r["raw"])
+        if r["norm"] is not None:
+            norm[r["arm"]].setdefault(r["game_id"], []).append(r["norm"])
+    summary = {"raw": raw, "norm_mean": {n: (round(sum(sum(v) / len(v) for v in norm[n].values()) / len(norm[n]), 4)
+                                             if norm[n] else None) for n in names},
+               "paired_vs_" + names[0]: {n: paired_ci(raw[names[0]], raw[n]) for n in names[1:]}, "results": results}
+    try:
+        Path(out_path).write_text(json.dumps(summary, indent=1, default=str))
+    except OSError:
+        pass
+    return summary

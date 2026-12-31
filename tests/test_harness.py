@@ -403,7 +403,9 @@ def test_controller_resumes_after_a_flash_and_coach_prompt_stays_lean():
 
 def test_explore_phase_holds_code_until_it_ends_and_tests_it_on_recorded_frames():
     import numpy as np
-    agent = HarnessAgent(HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="mock"))
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="mock")
+    cfg.explore_frac = 0.2
+    agent = HarnessAgent(cfg)
     agent._explore_gate({"remaining_s": 600}, 0.2)
     assert abs(agent.explore_end - 120.2) < 0.5           # 20% of a 10-minute episode
     rng = np.random.default_rng(0)
@@ -465,3 +467,112 @@ def test_challenger_that_scores_below_the_champion_goes_back_to_it():
     assert agent.ctl.version == 1
     agent._ctl_dequeue(agent.ctl_hold_until + 0.1)
     assert agent.ctl.version == 3
+
+
+def test_replays_that_only_toggle_a_pause_overlay_are_forgotten():
+    """Jam run: on a sliding puzzle Escape toggled a pause overlay; both still screens were "known", each replay
+    "left" one for the other, and the harness pressed Escape for the rest of the game."""
+    import io
+    from PIL import Image, ImageDraw
+    from gga_harness.commands import parse_program
+    from mock_env import CoinGame, Runner
+
+    class Board(CoinGame):
+        def __init__(self):
+            super().__init__(seed=3)
+            self.paused, self.was, self.toggles = False, False, 0
+
+        def tick(self, keys, clicks):
+            down = "Escape" in keys
+            if down and not self.was:
+                self.paused, self.toggles = not self.paused, self.toggles + 1
+            self.was = down
+
+        def render(self, paused=None):
+            paused = self.paused if paused is None else paused
+            im = Image.new("RGB", (self.W, self.H), (30, 30, 36) if paused else (200, 190, 160))
+            ImageDraw.Draw(im).rectangle((200, 150, 600, 450), fill=(90, 90, 90) if paused else (240, 240, 240))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=80)
+            return buf.getvalue()
+
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
+    cfg.probe_enabled = False
+    agent, g = HarnessAgent(cfg), Board()
+    seeded = []
+
+    def seed(sig):                               # both screens get Escape as their known way out
+        if not seeded:
+            seeded.append(1)
+            for paused in (False, True):
+                from gga_harness import perception as P
+                im = Image.open(io.BytesIO(g.render(paused))).convert("RGB")
+                agent.escapes.learn(P.small_gray(im), parse_program("tap Escape"), "tap Escape", 0.0)
+
+    orig = agent.escapes.match
+    step0 = agent.step
+
+    def step(obs, tools):
+        if getattr(agent, "game_started_for_test", False) is False and agent.mem is not None and len(agent.frames) > 3:
+            agent.game_started_for_test = True
+            seed(None)
+        return step0(obs, tools)
+
+    agent.step = step
+    Runner(agent, g, seconds=40.0, realtime=False).run()
+    assert seeded and g.toggles >= 1
+    assert g.toggles <= 6, f"kept toggling: {g.toggles}"
+
+
+def test_scouts_propose_other_controllers_that_wait_for_their_turn():
+    import time
+    import types
+    import numpy as np
+    cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
+    assert cfg.scouts == 2
+    agent = HarnessAgent(cfg)
+    for i in range(30):
+        v = np.full((64, 64, 3), 20, np.int16)
+        v[30:34, i:i + 4] = (220, 30, 30)
+        agent.rec.add(0.5 * i, v)
+    seen = []
+
+    def chat(messages, **kw):
+        text = messages[-1]["content"][-1]["text"]
+        seen.append(text)
+        if "ROBUST" in text:
+            code = "def control(s):\n    return s.find((1, 2, 3))[0].x"          # crashes on recorded frames
+        else:
+            code = "def control(s):\n    return 'hold ArrowUp' if int(s.t) % 2 else 'hold ArrowDown'"
+        return types.SimpleNamespace(text=f"IDEA: go up\nCODE:\n```python\n{code}\n```", seconds=1.0, usage={},
+                                     finish="stop", reasoning="", size=10)
+
+    agent.coach_client = types.SimpleNamespace(chat=chat, ep=cfg.coach)
+    assert not agent._scout_due({"remaining_s": 500}, 20.0), "no scouts before the coach wrote a controller"
+    agent._ctl_advice("CODE:\n```python\ndef control(s):\n    return 'hold ArrowRight'\n```", 20.0)
+    assert not agent._scout_due({"remaining_s": 500}, 21.0) and agent._scout_due({"remaining_s": 500}, 40.0)
+    from gga_harness.coach import scout_call
+    from gga_harness.prompts import SCOUTS
+    user = {"role": "user", "content": [{"type": "text", "text": "now"}]}
+    for w, task in zip(agent.scout_workers, SCOUTS):
+        w.submit(scout_call, agent.coach_client, "sys", [], user, task, agent.rec, 60, 1.5, tag=agent.epoch, started=40.0)
+    t0 = time.time()
+    while any(w.busy() for w in agent.scout_workers) and time.time() - t0 < 20:
+        time.sleep(0.05)
+    agent._poll_scouts(46.0)
+    assert user["content"][0]["text"] == "now", "the coach's own message must not change"
+    assert len(agent.scout_pool) == 1 and agent.gstats["scouts"]["rejected"] == 1
+    lib = agent.ctl_lib
+    lib.reading(45.0, 10.0), lib.reading(50.0, 60.0)
+    agent._scout_turn(60.0)
+    assert agent.ctl.version == 1, "a version that is improving keeps playing"
+    lib.reading(78.0, 60.0)
+    agent._scout_turn(80.0)
+    assert agent.ctl.version == 1, "flat, but in the middle of a run: wait for the run to end"
+    agent.scout_last_scene = 81.0
+    agent._scout_turn(82.0)
+    assert agent.ctl.version == 2 and "different idea" in agent.ctl_note and not agent.scout_pool
+    assert "other idea: go up" in lib.table(90.0)
+    lib.reading(95.0, 5.0), lib.reading(105.0, 20.0)
+    agent._ctl_judge(113.0)
+    assert agent.ctl.version == 1, "a worse idea goes back to the best version"

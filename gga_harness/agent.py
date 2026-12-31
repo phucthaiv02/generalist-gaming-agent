@@ -18,14 +18,14 @@ import numpy as np
 from PIL import Image
 
 from . import perception as P
-from .coach import Conversation, coach_call, parse_fields
+from .coach import Conversation, coach_call, parse_fields, scout_call
 from .commands import Compiler, fmt_program, norm_key, parse_program, uses_mouse
 from .compat import Action, ToolTable, jpeg_bytes, obs_get, refusal_text, was_restarted
 from .config import HarnessConfig
 from .controller import Controller, Recorder, compile_controller, dry_run, dry_test
 from .llm import ChatClient, Worker, user_message
 from .memory import GameMemory, RunMemory
-from .prompts import RECONSIDER, REFLECT, SYSTEM_ACT, SYSTEM_COACH
+from .prompts import RECONSIDER, REFLECT, SCOUTS, SYSTEM_ACT, SYSTEM_COACH
 from .sandbox import extract_code
 from .effects import EffectLearner
 from .strategy import ControllerLibrary, EscapeMemory, score_value
@@ -46,6 +46,7 @@ EXPLORE_NOTE = ("EXPLORE phase until t={end:.0f}s: no controller plays yet; you 
                 "object, what ends a run and what gives score; write what each one did in LEARNED. You may send "
                 "CODE already: it is tested on recorded frames of this game and starts when the phase ends.")
 ESCAPE_LEARN_S = 3.0     # a scene change this soon after an input sent from a still, fresh screen credits it
+ESCAPE_LOOP_N, ESCAPE_LOOP_S, ESCAPE_OFF_S = 4, 20.0, 60.0   # this many replays within LOOP_S, nothing else happening = a loop
 RESTART_EVERY_S = 20.0   # a key the brief names as restart/reset is let through at most this often (ctl/actor)
 _K = r"['\"‘’“”]?([A-Za-z0-9]|Space|Enter|Esc(?:ape)?|Backspace|Tab)['\"‘’“”]?"
 RESTART_RES = [re.compile(r"(?:press|hit|tap|push)\s+(?:the\s+)?" + _K + r"(?:\s+key)?\s+(?:to|=|:)\s*(?:re-?start|reset|retry|try again|play again|new game)", re.I),
@@ -83,6 +84,7 @@ class HarnessAgent:
         self.coach_client = ChatClient(self.cfg.coach)
         self.actor_worker = Worker()
         self.coach_worker = Worker()
+        self.scout_workers = [Worker() for _ in range(max(0, self.cfg.scouts))]
         self.run = RunMemory(self.cfg.lessons_max)
         self.table, self._tools_id = ToolTable([]), None
         self.game_index = 0
@@ -107,7 +109,7 @@ class HarnessAgent:
         self.mem = GameMemory(self.game_index, self.glog)
         self.gstats = {"modes": Counter(), "inputs": Counter(), "tools": Counter(), "lat": {"actor": [], "coach": []},
                        "llm_errors": Counter(), "stale": Counter(), "ctl_calls": 0, "ctl_errors": 0,
-                       "step_ms": [], "started_wall": time.time()}
+                       "scouts": Counter(), "step_ms": [], "started_wall": time.time()}
         self._logged_start = False
         self.crop = P.Cropper(self.cfg.crop)
         self.tracker = P.Tracker()
@@ -156,8 +158,13 @@ class HarnessAgent:
         self.entry_small = None       # the screen as it looked right after the last scene change
         self.quiet_t = 0.0            # last game time the screen moved noticeably
         self.esc_pending = None       # (item, sent at) of a replay waiting for its verdict
+        self.esc_recent = []          # (t, id, input) of the latest replays, to notice loops
+        self.esc_off_until = -1.0
         self.esc_last_t = -1e9
         self.ctl_lib = ControllerLibrary()
+        self.scout_t = -1e9           # game time of the last scout round
+        self.scout_pool: list = []    # tested candidates: dict(src, fn, idea, report, t)
+        self.scout_last_scene = -1e9
         self.effects = EffectLearner()
         self.ctl_queued = None        # (src, fn, t): new code waiting for the running version's trial to end
         self.ctl_pause = None         # (t, screen before) when a scene change stopped the controller
@@ -211,6 +218,7 @@ class HarnessAgent:
             "score_readings": self.mem.scores[-20:], "last_notes": self.notes, "events": self.mem.events[-40:],
             "crop_box": self.crop.box, "lessons_after_game": list(self.run.lessons),
             "controls_learned": self.effects.summary(),
+            "scouts": dict(g["scouts"]),
             "known_screens": [{k: it[k] for k in ("id", "cmd", "uses", "ok", "fails", "learned")} for it in self.escapes.items],
             "controller_versions": [{"v": v["v"], "played_s": round(self.ctl_lib.seconds(v, self.last_el if self.last_el != float("inf") else 0.0), 1),
                                      **self.ctl_lib.stats(v), "stops": v["stops"], "broken": bool(v.get("broken"))}
@@ -405,6 +413,8 @@ class HarnessAgent:
         self._explore_gate(info, el)
         self._ctl_judge(el)
         self._ctl_dequeue(el)
+        self._poll_scouts(el)
+        self._scout_turn(el)
         self._ctl_flash_resume(el, small)
         if self.ctl is not None and self.ctl.on:
             act = self._ctl_step(el, delta, refused, W, H, skey)
@@ -494,6 +504,10 @@ class HarnessAgent:
                 self.esc_pending = None
                 self.mem.event(el, f"replay on known screen #{pend[0]['id']} did nothing", cmd=pend[0]["cmd"],
                                fails=pend[0]["fails"])
+        if scene and pend is None and el - self.esc_last_t > 1.0:
+            self.esc_recent = []         # the game changed screen by itself (a death, a new level): no loop
+        if scene:
+            self.scout_last_scene = el
         if scene or self.entry_small is None:
             e = self.run_entry
             if (scene and e is not None and e.get("_esc") is not None and e["src"] != "escape"
@@ -515,8 +529,22 @@ class HarnessAgent:
             return None
         if self.run_entry is not None and el + self.lat_est < self.commit_until - 0.05:
             return None
+        if el < self.esc_off_until:
+            return None
         it = self.escapes.match(small)
         if it is None:
+            return None
+        self.esc_recent = [r for r in self.esc_recent if el - r[0] <= ESCAPE_LOOP_S
+                           and r[2] == it["cmd"].split(";")[0].strip()]      # a toggle: the same input every time
+        self.esc_recent.append((el, it["id"], it["cmd"].split(";")[0].strip()))
+        if len(self.esc_recent) >= ESCAPE_LOOP_N:
+            # Replays in quick succession do not lead back to play: the input only toggles between still screens
+            # (a pause overlay on a board that waits for a move). Forget those screens and leave them to the models.
+            ids = {r[1] for r in self.esc_recent}
+            self.escapes.items = [x for x in self.escapes.items if x["id"] not in ids]
+            self.esc_recent, self.esc_off_until = [], el + ESCAPE_OFF_S
+            self.mem.event(el, f"known screens {sorted(ids)} forgotten: their replays only went round in circles")
+            self.glog.write("escape", el, action="loop", ids=sorted(ids))
             return None
         it["uses"] += 1
         self.esc_pending, self.esc_last_t = (it, el), el
@@ -801,6 +829,78 @@ class HarnessAgent:
         self.coach_fresh = True
         self.coach_worker.submit(coach_call, self.coach_client, SYSTEM_COACH, history, user, budget,
                                  tag=self.epoch, started=el)
+        if self._scout_due(info, el):
+            self.scout_t = el
+            for i, w in enumerate(self.scout_workers):
+                if not w.busy():
+                    self.gstats["scouts"]["asked"] += 1
+                    w.submit(scout_call, self.coach_client, SYSTEM_COACH, history, user, SCOUTS[i % len(SCOUTS)],
+                             self.rec, self.cfg.dry_frames, self.cfg.dry_cap_s, self.cfg.coach_live_budget or None,
+                             tag=self.epoch, started=el)
+
+    # =========================================================================================
+    # scouts: parallel samples of the coach, each asked for a different controller
+    # =========================================================================================
+    def _scout_due(self, info, el) -> bool:
+        """Only in games where the coach itself found a controller worth writing, when nothing is climbing."""
+        if not self.scout_workers or not self.cfg.controller_enabled or self.turn_hold or not self.ctl_lib.versions:
+            return False
+        rem = info.get("remaining_s")
+        if (rem is not None and float(rem) < 45) or el - self.scout_t < self.cfg.scout_every_s:
+            return False
+        if len(self.scout_pool) >= self.cfg.scout_pool:
+            return False
+        c = self.ctl
+        if c is None or not c.on:
+            return True
+        v = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+        return v is None or self.ctl_lib.flat_for(v, el) >= 0.5 * self.cfg.scout_flat_s
+
+    def _poll_scouts(self, el) -> None:
+        for w in self.scout_workers:
+            got = w.take()
+            if got is None:
+                continue
+            res, err, tag, started = got
+            if tag != self.epoch:
+                continue
+            if err is not None:
+                self.gstats["scouts"]["failed"] += 1
+                self.glog.write("scout", el, asked=started, error=repr(err)[:300])
+                continue
+            known = any(v["src"] == res["src"] for v in self.ctl_lib.versions)
+            ok = bool(res["fn"]) and not res["err"] and not known
+            self.gstats["scouts"]["ok" if ok else "rejected"] += 1
+            self.glog.write("scout", el, asked=started, idea=res["idea"], error=res["err"], known=known,
+                            report=res["report"], source=res["src"], seconds=res["chat"].seconds,
+                            usage=res["chat"].usage)
+            if ok:
+                self.scout_pool.append(dict(src=res["src"], fn=res["fn"], idea=res["idea"], report=res["report"], t=el))
+                del self.scout_pool[:-self.cfg.scout_pool]
+
+    def _scout_turn(self, el) -> None:
+        """Give the next candidate its trial, preferably between two runs of the game, never while the running
+        version is still in its own trial, being held as the best one, or improving."""
+        if not self.scout_pool or self.turn_hold or self.ctl_queued is not None or el < self.ctl_hold_until:
+            return
+        c = self.ctl
+        if c is not None:
+            v = self.ctl_lib.get(getattr(c, "version", 0) or 0)
+            if v is not None:
+                flat = self.ctl_lib.flat_for(v, el)
+                if self.ctl_lib.seconds(v, el) < self.cfg.ctl_min_trial_s or flat < self.cfg.scout_flat_s:
+                    return
+                between = not c.on or el - self.scout_last_scene < 3.0
+                if not between and flat < 2 * self.cfg.scout_flat_s:
+                    return
+        q = self.scout_pool.pop(0)
+        v = self.ctl_lib.add(q["src"], el)
+        v["idea"] = q["idea"] or "robust variant"
+        if self._ctl_install(v, el, "start", q["fn"]):
+            self.gstats["scouts"]["played"] += 1
+            self.ctl_note = (f"v{v['v']} is a different idea written in parallel ({v['idea'][:160]}); it plays a "
+                             f"{self.cfg.ctl_min_trial_s:.0f} s trial. Judge it by the score; answer CODE: keep "
+                             f"meanwhile unless it does nothing.\n{q['report']}").strip()
 
     def _poll_coach(self, el) -> None:
         got = self.coach_worker.take()
@@ -909,7 +1009,7 @@ class HarnessAgent:
             return
         fn, err = compile_controller(src)
         report = ""
-        if fn is not None and self.cfg.explore_frac > 0:
+        if fn is not None and (self.cfg.explore_frac > 0 or self.cfg.dry_test):
             err, report = dry_test(fn, src, self.rec, self.cfg.dry_frames, self.cfg.dry_cap_s)
         elif fn is not None:
             err = dry_run(fn, src, list(self.ctl_samples), self.tracker)

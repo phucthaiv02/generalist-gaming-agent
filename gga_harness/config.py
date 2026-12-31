@@ -84,6 +84,11 @@ class HarnessConfig:
     dry_cap_s: float = 1.5
     ctl_judge: bool = False             # G: champion/challenger: a new version that scores below the best one after
     ctl_champ_hold_s: float = 25.0      #    its trial goes back to the best; the best then plays this long untouched
+    dry_test: bool = False              # test new controller code on recorded frames (always on while explore_frac > 0)
+    scouts: int = 0                     # H: extra coach samples asked in parallel for a DIFFERENT controller each
+    scout_every_s: float = 25.0         #    at most one round this often
+    scout_pool: int = 3                 #    tested candidates waiting for a turn to play
+    scout_flat_s: float = 25.0          #    a running version without a better reading for this long may be swapped out
     ctl_min_trial_s: float = 20.0       # new code for a controller that runs fine waits until it has played this long
     ctl_slow_s: float = 0.12
 
@@ -126,7 +131,13 @@ class HarnessConfig:
         c.coach_live_budget = 1200
         c.ctl_judge = True              # G: run F had 17-23 controller versions per real-time game
         c.ctl_min_trial_s = 30.0
-        c.explore_frac = 0.2            # F: the actor and the coach's experiments play first; code waits (A's best Off Line)
+        # H (jam logs, 2026-12): the coach stream was idle ~45% of a game, asked only every 15 s while no controller
+        # played, and the explore phase (F, G) made that the first 20% of every game. Now it is asked again at once,
+        # code may start as soon as it passes its test, and idle GPU time goes to parallel, different candidates.
+        c.coach_every_s = 6.0
+        c.explore_frac = 0.0
+        c.dry_test = True
+        c.scouts = 2
         c.trail_hold_ms = 1600
         return c
 

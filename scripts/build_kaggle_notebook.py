@@ -61,6 +61,8 @@ LOCAL_EVAL = 'local'             # commit run only (never in the rerun):
                                  #  'smoke': each sample game for SMOKE_MINUTES in a separate gga.game process
                                  #  'jam':   gga_harness/local_eval.evaluate_jam plays the Open Jam test set (attach
                                  #           the dataset alexchilton/gga-open-jam-games-test-set), JAM_MINUTES each
+                                 #  'arms':  evaluate_jam_arms: the configurations in ARMS play the same jam games in
+                                 #           this one session, alternating (paired comparison) -> jam_arms.json
                                  #  'none':  just start the model server
 MAKE_SUBMITTABLE = True          # commit run: also start GGAInferenceServer so the version gets the placeholder
                                  # submission.parquet the Submit button needs (the rerun always serves)
@@ -70,6 +72,9 @@ JAM_GAMES = None                 # 'jam': None = every scored, non-trivial jam g
 JAM_MINUTES = 2.0
 JAM_REPEATS = 1
 JAM_UNSCORED = False             # also the games no simple policy scored on (did the agent get them started?)
+ARMS = {'base': {'scouts': 0, 'explore_frac': 0.2, 'coach_every_s': 15.0},   # version G (plus bug fixes)
+        'H': {}}                                                              # the current defaults
+ARMS_WALL_S = 7.5 * 3600         # stop before the session limit; a game always has all its arms
 LOCAL_WAIT_S = 45 * 60           # commit run: how long to wait for the model before the local evaluation
 WORK = Path('/kaggle/working'); WORK.mkdir(parents=True, exist_ok=True)
 
@@ -201,6 +206,21 @@ if not RERUN and LOCAL_EVAL == 'local' and ok:
             shutil.make_archive(str(WORK / 'runs'), 'zip', str(WORK / 'runs'))
     for k in ('GGA_LOG_DIR', 'GGA_VERBOSE'):
         os.environ.pop(k, None)
+
+if not RERUN and LOCAL_EVAL == 'arms' and ok:
+    import shutil
+    os.environ.update(GGA_VERBOSE='0', GGA_HEADLESS='1', GGA_BASE_URL='http://127.0.0.1:8001/v1', GGA_MODEL='flashnext')
+    from gga_harness.local_eval import evaluate_jam_arms
+    t0 = time.time()
+    try:
+        evaluate_jam_arms(ARMS, minutes=JAM_MINUTES, repeats=JAM_REPEATS, game_ids=JAM_GAMES,
+                          out_path=WORK / 'jam_arms.json', log_root=WORK / 'runs' / 'arms', max_wall_s=ARMS_WALL_S)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+    finally:
+        print(f'arms evaluation finished in {(time.time() - t0) / 60:.1f} min')
+        if (WORK / 'runs').exists():
+            shutil.make_archive(str(WORK / 'runs'), 'zip', str(WORK / 'runs'))
 
 if not RERUN and LOCAL_EVAL == 'jam' and ok:
     # The jam set repoints the gga harness at its own games: nothing else is played in this run.

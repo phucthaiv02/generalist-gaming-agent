@@ -79,3 +79,10 @@ This is one conversation for the whole game: your earlier replies and reasoning 
 REFLECT = """The game is about to end. In one line starting with LESSON:, write a general habit that would help in ANY unfamiliar game next time (about menus, controls discovery, timing, controllers, or what wasted time here). Do not name this game or its objects. If nothing general was learned, write LESSON: none"""
 
 RECONSIDER = """No visible progress for a while. Let me reconsider: list the assumptions your PLAN rests on, mark which ones you actually observed, and test an unobserved one now (a different key, clicking a different element, moving somewhere new)."""
+
+
+# H: parallel scouts. Same conversation as the coach, one extra paragraph each; only their code is used.
+SCOUTS = (
+    """SCOUT TASK (this message only): another copy of you is already improving the current approach. You look for a DIFFERENT way to play that could score several times more. Re-read the brief and the controls: which rule, input, bonus or object has not been used yet, and what would a player far better than us do? Skip the usual format. Reply with one line starting with IDEA:, then CODE: and one complete controller in a ```python block that plays that idea from any state of the game (it must also get out of a game-over or start screen).""",
+    """SCOUT TASK (this message only): another copy of you is already improving the current approach. You write the most ROBUST controller you can: assume object detection often fails, so it must keep giving sensible inputs without it (steady rhythm, sweeps, varied movement, constant firing or collecting, whatever fits the brief), use at most one or two reliable colours, and never answer nothing for more than a second. Skip the usual format. Reply with one line starting with IDEA:, then CODE: and one complete controller in a ```python block (it must also get out of a game-over or start screen).""",
+)
