@@ -529,7 +529,7 @@ def test_scouts_propose_other_controllers_that_wait_for_their_turn():
     import types
     import numpy as np
     cfg = HarnessConfig.preset_kaggle(base_url="http://127.0.0.1:9/v1", model="none")
-    assert cfg.scouts == 2
+    cfg.scouts, cfg.explore_frac = 2, 0.0
     agent = HarnessAgent(cfg)
     for i in range(30):
         v = np.full((64, 64, 3), 20, np.int16)

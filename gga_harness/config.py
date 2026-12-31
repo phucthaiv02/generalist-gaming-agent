@@ -134,10 +134,11 @@ class HarnessConfig:
         # H (jam logs, 2026-12): the coach stream was idle ~45% of a game, asked only every 15 s while no controller
         # played, and the explore phase (F, G) made that the first 20% of every game. Now it is asked again at once,
         # code may start as soon as it passes its test, and idle GPU time goes to parallel, different candidates.
-        c.coach_every_s = 6.0
-        c.explore_frac = 0.0
+        # REJECTED in the paired run (Kaggle Version 24: 8 better, 15 worse): the defaults are G's again.
+        c.coach_every_s = 15.0
+        c.explore_frac = 0.2
         c.dry_test = True
-        c.scouts = 2
+        c.scouts = 0
         c.trail_hold_ms = 1600
         return c
 

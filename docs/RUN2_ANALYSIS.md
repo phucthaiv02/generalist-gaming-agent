@@ -174,4 +174,6 @@ Result (Version 24, all 24 pairs): H better on 8 games, worse on 15, equal on 1;
 docs/jam/V24_G_vs_H.json; mean normalised G 0.845, H 0.707. By the rule fixed before the run: REJECT H.
 Scout versions held the best score reading in 3 of the 19 games whose details could be read; H tried more versions
 per game without better scores. The server handled 4 concurrent requests and the actor did not slow down.
-super_section: H scored 0 against 7537, no controller in 60 coach replies.
+super_section: H's 0 (against 7537) is a page that hung on its loading text from t=0, not play. Without it: 8 better,
+14 worse, relative difference -0.152, 90% interval [-0.326, +0.033]: still REJECT. Three changes were tested together,
+so which of them hurts is not known. Defaults are back to G (plus the replay-loop fix).
