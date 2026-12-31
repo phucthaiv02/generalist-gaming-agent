@@ -1,0 +1,178 @@
+{
+ "kaggle_version": 24,
+ "commit": "fda2077",
+ "minutes": 5,
+ "arms": {
+  "base": "G + replay-loop fix",
+  "H": "scouts, coach back to back, no explore delay"
+ },
+ "norm_mean_as_run": {
+  "base": 0.8449,
+  "H": 0.7071
+ },
+ "note": "falling_down base 61 -> 67 from get_score (jam_raw fix)",
+ "raw": {
+  "base": {
+   "dive_and_pick": [
+    4.0
+   ],
+   "captain_katamov": [
+    100.0
+   ],
+   "hyperspace": [
+    5.0
+   ],
+   "stay_off_the_line": [
+    5606.0
+   ],
+   "terraform": [
+    70.0
+   ],
+   "radius_raid": [
+    1085.0
+   ],
+   "super_section": [
+    7537.0
+   ],
+   "starship_toggle": [
+    2668.0
+   ],
+   "lovely_drive": [
+    36.0
+   ],
+   "gauntlet_13c": [
+    15.0
+   ],
+   "falling_down": [
+    67.0
+   ],
+   "junojs": [
+    1813.0
+   ],
+   "lazer_car": [
+    660.0
+   ],
+   "far_from_ground_control": [
+    1297.0
+   ],
+   "boing_kat": [
+    177.0
+   ],
+   "cat_out": [
+    161.0
+   ],
+   "roads": [
+    1764.0
+   ],
+   "pulse": [
+    17.0
+   ],
+   "glitched_15": [
+    6.0
+   ],
+   "backspace_figadore": [
+    52.0
+   ],
+   "bridge_the_gap": [
+    3.0
+   ],
+   "reverse_ground_battle": [
+    1900.0
+   ],
+   "sopwith_back": [
+    500.0
+   ],
+   "rainbow_dash": [
+    14800.0
+   ]
+  },
+  "H": {
+   "dive_and_pick": [
+    4.0
+   ],
+   "captain_katamov": [
+    1100.0
+   ],
+   "hyperspace": [
+    9.0
+   ],
+   "stay_off_the_line": [
+    4251.0
+   ],
+   "terraform": [
+    45.0
+   ],
+   "radius_raid": [
+    350.0
+   ],
+   "super_section": [
+    0.0
+   ],
+   "starship_toggle": [
+    3027.0
+   ],
+   "lovely_drive": [
+    50.0
+   ],
+   "gauntlet_13c": [
+    30.0
+   ],
+   "falling_down": [
+    54.0
+   ],
+   "junojs": [
+    1233.0
+   ],
+   "lazer_car": [
+    471.0
+   ],
+   "far_from_ground_control": [
+    1387.0
+   ],
+   "boing_kat": [
+    38.0
+   ],
+   "cat_out": [
+    385.0
+   ],
+   "roads": [
+    1283.0
+   ],
+   "pulse": [
+    106.0
+   ],
+   "glitched_15": [
+    2.0
+   ],
+   "backspace_figadore": [
+    21.0
+   ],
+   "bridge_the_gap": [
+    1.0
+   ],
+   "reverse_ground_battle": [
+    900.0
+   ],
+   "sopwith_back": [
+    0.0
+   ],
+   "rainbow_dash": [
+    5300.0
+   ]
+  }
+ },
+ "paired_vs_base": {
+  "H": {
+   "n": 24,
+   "better": 8,
+   "worse": 15,
+   "equal": 1,
+   "sign_p": 0.21,
+   "rel_diff": -0.1872,
+   "ci90": [
+    -0.3688,
+    -0.0001
+   ]
+  }
+ }
+}

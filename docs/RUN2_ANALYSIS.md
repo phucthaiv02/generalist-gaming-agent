@@ -169,3 +169,9 @@ Changes
 Test: Kaggle Version 24, arms G (with fix 3) and H, same session, same seeds, alternating order, 24 jam games x 5 min.
 Rule fixed before the run: ACCEPT if the 90% interval of the relative difference is above 0; REPEAT with new seeds if
 the mean is at least +0.08 and more games are better than worse; otherwise REJECT.
+
+Result (Version 24, all 24 pairs): H better on 8 games, worse on 15, equal on 1; relative difference and interval in
+docs/jam/V24_G_vs_H.json; mean normalised G 0.845, H 0.707. By the rule fixed before the run: REJECT H.
+Scout versions held the best score reading in 3 of the 19 games whose details could be read; H tried more versions
+per game without better scores. The server handled 4 concurrent requests and the actor did not slow down.
+super_section: H scored 0 against 7537, no controller in 60 coach replies.
